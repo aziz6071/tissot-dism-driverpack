@@ -1,45 +1,61 @@
+; tissot_touch.inf
+;
+; Driver touch FocalTech FT5435 untuk Xiaomi Mi A1 (tissot / MSM8953).
+;
+; Hardware ID sengaja memakai FTSC5435 (bukan FTTS8719) supaya driver lama
+; FocalTechTouch.sys - yang terbukti tidak punya jalur I2C dan membuat mesin
+; hang saat start device - tidak ikut ter-bind ke node ini.
+
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = HIDClass
-ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
-Provider    = %ManufacturerName%
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 11/30/2026,1.0.0.0
 CatalogFile = tissot_touch.cat
-DriverVer   = 12/31/2026,1.0.0.0
 PnpLockDown = 1
 
 [DestinationDirs]
 DefaultDestDir = 12
 
 [SourceDisksNames]
-1 = %DiskName%,,,""
+1 = %DiskName%
 
 [SourceDisksFiles]
-tissot_touch.sys = 1,,
+tissot_touch.sys = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTARM64
+%ProviderName% = Tissot, NTARM64
 
-[Standard.NTARM64]
-%DeviceDesc% = TissotTouch_Device, ACPI\FTSC5435
+[Tissot.NTARM64]
+%DeviceDesc% = Tissot_Device, ACPI\FTSC5435
 
-[TissotTouch_Device.NT]
+; ---------------------------------------------------------------- install
+
+[Tissot_Device.NT]
 CopyFiles = Drivers_Dir
 
 [Drivers_Dir]
 tissot_touch.sys
 
-[TissotTouch_Device.NT.Services]
-AddService = tissot_touch, 0x00000002, TissotTouch_Service_Inst
+[Tissot_Device.NT.Services]
+AddService = tissottouch, %SPSVCINST_ASSOCSERVICE%, Tissot_Service
 
-[TissotTouch_Service_Inst]
-DisplayName    = %ServiceDesc%
-ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
-StartType      = 3               ; SERVICE_DEMAND_START
-ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
-ServiceBinary  = %12%\tissot_touch.sys
+[Tissot_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1                ; SERVICE_KERNEL_DRIVER
+StartType     = 3                ; SERVICE_DEMAND_START
+ErrorControl  = 1                ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\tissot_touch.sys
+
+; ---------------------------------------------------------------- strings
 
 [Strings]
-ManufacturerName = "Tissot WOA Community"
-DiskName         = "Tissot FT5435 Touch Driver Disk"
-DeviceDesc       = "FocalTech FT5435 I2C Touch Screen"
-ServiceDesc      = "FocalTech FT5435 Touch Driver Service"
+ProviderName          = "Tissot WOA Project"
+DiskName              = "Tissot Touch Driver"
+DeviceDesc            = "Tissot FocalTech FT5435 Touch Controller"
+ServiceDesc           = "Tissot FocalTech FT5435 Touch Controller"
+SPSVCINST_ASSOCSERVICE = 0x00000002
