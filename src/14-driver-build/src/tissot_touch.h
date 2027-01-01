@@ -44,8 +44,8 @@
 
 /* ------------------------------------------------------------------ pin touch */
 
-#define PIN_SCL     10
-#define PIN_SDA     11
+#define PIN_SDA     10
+#define PIN_SCL     11
 #define PIN_RST     64
 #define PIN_INT     65
 
