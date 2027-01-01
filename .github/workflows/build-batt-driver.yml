@@ -1,0 +1,91 @@
+name: Build Tissot Battery SPMI Driver (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/tissot-batt-spmi/**'
+      - '.github/workflows/build-batt-driver.yml'
+
+jobs:
+  build-batt-arm64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect WDK and SDK versions
+        shell: pwsh
+        run: |
+          $incRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $wdk = Get-ChildItem $incRoot -Directory -ErrorAction SilentlyContinue |
+                 Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
+                 Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $wdk) {
+            choco install windowsdriverkit11 -y --no-progress
+            $wdk = Get-ChildItem $incRoot -Directory |
+                   Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
+                   Sort-Object Name -Descending | Select-Object -First 1
+          }
+          $sdk = Get-ChildItem $incRoot -Directory |
+                 Where-Object { Test-Path (Join-Path $_.FullName "shared\specstrings.h") } |
+                 Sort-Object Name -Descending | Select-Object -First 1
+
+          echo "WDK_VER=$($wdk.Name)" >> $env:GITHUB_ENV
+          echo "SDK_VER=$($sdk.Name)" >> $env:GITHUB_ENV
+
+      - name: Compile tissot_batt_spmi.sys (ARM64)
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $src  = "$root\src\tissot-batt-spmi"
+          $out  = "$root\src\tissot-batt-spmi\out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $wdkBase = "C:\Program Files (x86)\Windows Kits\10"
+          $wdkVer  = $env:WDK_VER
+          $sdkVer  = $env:SDK_VER
+
+          $kmInc   = "$wdkBase\Include\$wdkVer\km"
+          $kmCrt   = "$wdkBase\Include\$wdkVer\km\crt"
+          $sdkShr  = "$wdkBase\Include\$sdkVer\shared"
+          $wdkShr  = "$wdkBase\Include\$wdkVer\shared"
+          $kmLib   = "$wdkBase\Lib\$wdkVer\km\arm64"
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath  = & $vswhere -latest -property installationPath
+          $msvcVer = (Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+          $cl      = "$vsPath\VC\Tools\MSVC\$msvcVer\bin\Hostx64\arm64\cl.exe"
+          $link    = "$vsPath\VC\Tools\MSVC\$msvcVer\bin\Hostx64\arm64\link.exe"
+
+          $cflags = @(
+            "/c", "/O2", "/kernel", "/W3", "/Oi",
+            "/D_ARM64_", "/D_WIN64", "/DNT=1",
+            "/I$kmInc", "/I$kmCrt", "/I$wdkShr", "/I$sdkShr", "/I$src"
+          )
+
+          & $cl @cflags "$src\tissot_batt_spmi.c" "/Fo$out\tissot_batt_spmi.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $libs = @(
+            "$kmLib\ntoskrnl.lib",
+            "$kmLib\hal.lib",
+            "$kmLib\wdm.lib",
+            "$kmLib\bufferoverflowfastfailk.lib"
+          )
+          if (Test-Path "$kmLib\libcntpr.lib") {
+            $libs += "$kmLib\libcntpr.lib"
+          }
+
+          & $link /nologo /DRIVER /MACHINE:ARM64 /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /OPT:REF `
+            "/OUT:$out\tissot_batt_spmi.sys" "$out\tissot_batt_spmi.obj" @libs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Item "$out\tissot_batt_spmi.sys"
+
+      - name: Upload tissot_batt_spmi.sys artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tissot_batt_spmi-arm64
+          path: src/tissot-batt-spmi/out/tissot_batt_spmi.sys
