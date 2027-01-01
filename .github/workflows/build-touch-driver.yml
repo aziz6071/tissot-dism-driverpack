@@ -64,9 +64,10 @@ jobs:
           $msvcVer = (Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
           $cl      = "$vsPath\VC\Tools\MSVC\$msvcVer\bin\Hostx64\arm64\cl.exe"
           $link    = "$vsPath\VC\Tools\MSVC\$msvcVer\bin\Hostx64\arm64\link.exe"
+          $msvcLib = "$vsPath\VC\Tools\MSVC\$msvcVer\lib\arm64"
 
           $cflags = @(
-            "/c", "/O2", "/kernel", "/W3", "/GS-",
+            "/c", "/O2", "/kernel", "/W3", "/Oi",
             "/D_ARM64_", "/D_WIN64", "/DNT=1",
             "/I$kmInc", "/I$kmCrt", "/I$wdkShr", "/I$sdkShr", "/I$src"
           )
@@ -79,10 +80,18 @@ jobs:
           $libs = @(
             "$kmLib\ntoskrnl.lib",
             "$kmLib\hal.lib",
+            "$kmLib\wdm.lib",
+            "$kmLib\bufferoverflowk.lib",
             "$kmLib\bufferoverflowfastfailk.lib"
           )
           if (Test-Path "$kmLib\vhfkm.lib") {
             $libs += "$kmLib\vhfkm.lib"
+          }
+          if (Test-Path "$kmLib\libcntpr.lib") {
+            $libs += "$kmLib\libcntpr.lib"
+          }
+          if (Test-Path "$msvcLib\libvcruntime.lib") {
+            $libs += "$msvcLib\libvcruntime.lib"
           }
 
           & $link /nologo /DRIVER /MACHINE:ARM64 /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /OPT:REF `
