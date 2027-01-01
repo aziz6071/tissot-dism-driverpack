@@ -1,0 +1,45 @@
+; tissot_batt_spmi.inf - Kerangka driver WDM SPMI Battery/Charger MSM8953 (tissot)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2027,0.1.0.0
+CatalogFile = tissot_batt_spmi.cat
+PnpLockDown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+tissot_batt_spmi.sys = 1
+
+[Manufacturer]
+%ProviderName% = TissotBatt, NTARM64
+
+[TissotBatt.NTARM64]
+%DeviceDesc% = TissotBatt_Device, ACPI\TISS0200
+
+[TissotBatt_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+tissot_batt_spmi.sys
+
+[TissotBatt_Device.NT.Services]
+AddService = tissotbatt, 0x00000002, TissotBatt_Service
+
+[TissotBatt_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\tissot_batt_spmi.sys
+
+[Strings]
+ProviderName = "Tissot WOA Project"
+DiskName     = "Tissot Battery/SPMI Driver"
+DeviceDesc   = "Tissot PMI8940/8950 SPMI Battery Monitor (Stage 1)"

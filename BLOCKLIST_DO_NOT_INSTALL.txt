@@ -1,0 +1,13 @@
+BLOCKLIST - JANGAN PERNAH DIINJECT KE XIAOMI MI A1 (tissot / MSM8953)
+====================================================================
+1. qcpep850 / qcpep.wd8998  -> BSOD SYSTEM_THREAD_EXCEPTION_NOT_HANDLED
+2. FocalTechTouch (FTTS8719) -> Hang sebelum logo Windows
+3. qci2c850 / qci2c8998      -> SDM845 GENI / MSM8998 BLSP tidak kompatibel dgn MSM8953
+4. qcgpio850 / qcgpio8998    -> Pin map & interrupt controller berbeda
+5. qcdx850 / qcdx8998        -> Adreno 630 / 540 (tissot = Adreno 506, chipid 0x5000600)
+6. qcwlan850                 -> WCN3990 PCIe/SNOC (tissot = Pronto/WCN3680B)
+7. qcbtfmuart850 / 8998      -> UART HCI BT (tissot = Riva SMD)
+8. qcaud*850 / qcslimbus850  -> Audio SDM845/WCD934x (tissot = msm8952-audio-codec)
+9. qccam*850                 -> Camera Spectra 280 (tissot = MSM8953 CCI/CSIPHY/ISPIF)
+10. qcbatt*850 / qcfgbcl850  -> PM845/PMI8998 (tissot = PM8953 + PMI8940/PMI8950)
+11. qcspmi* / qcpmic*        -> Register PMIC berbeda dari MSM8953
