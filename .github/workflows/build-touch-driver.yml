@@ -15,20 +15,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install WDK
+      - name: Detect WDK and SDK versions
         shell: pwsh
         run: |
-          $wdk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue |
+          $incRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $wdk = Get-ChildItem $incRoot -Directory -ErrorAction SilentlyContinue |
                  Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
                  Sort-Object Name -Descending | Select-Object -First 1
           if (-not $wdk) {
             choco install windowsdriverkit11 -y --no-progress
+            $wdk = Get-ChildItem $incRoot -Directory |
+                   Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
+                   Sort-Object Name -Descending | Select-Object -First 1
           }
-          $wdk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
-                 Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
+          $sdk = Get-ChildItem $incRoot -Directory |
+                 Where-Object { Test-Path (Join-Path $_.FullName "shared\specstrings.h") } |
                  Sort-Object Name -Descending | Select-Object -First 1
+
+          if (-not $sdk) {
+            throw "Windows SDK (shared\specstrings.h) tidak ditemukan di $incRoot"
+          }
+
           echo "WDK_VER=$($wdk.Name)" >> $env:GITHUB_ENV
-          Write-Host "Using WDK version: $($wdk.Name)"
+          echo "SDK_VER=$($sdk.Name)" >> $env:GITHUB_ENV
+          Write-Host "Using WDK: $($wdk.Name)"
+          Write-Host "Using SDK: $($sdk.Name)"
 
       - name: Compile tissot_touch.sys (ARM64)
         shell: pwsh
@@ -39,11 +50,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path $out | Out-Null
 
           $wdkBase = "C:\Program Files (x86)\Windows Kits\10"
-          $ver     = $env:WDK_VER
-          $kmInc   = "$wdkBase\Include\$ver\km"
-          $kmCrt   = "$wdkBase\Include\$ver\km\crt"
-          $kmShr   = "$wdkBase\Include\$ver\shared"
-          $kmLib   = "$wdkBase\Lib\$ver\km\arm64"
+          $wdkVer  = $env:WDK_VER
+          $sdkVer  = $env:SDK_VER
+
+          $kmInc   = "$wdkBase\Include\$wdkVer\km"
+          $kmCrt   = "$wdkBase\Include\$wdkVer\km\crt"
+          $sdkShr  = "$wdkBase\Include\$sdkVer\shared"
+          $wdkShr  = "$wdkBase\Include\$wdkVer\shared"
+          $kmLib   = "$wdkBase\Lib\$wdkVer\km\arm64"
 
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath  = & $vswhere -latest -property installationPath
@@ -53,8 +67,8 @@ jobs:
 
           $cflags = @(
             "/c", "/O2", "/kernel", "/W3", "/GS-",
-            "/D_ARM64_", "/D_WIN64", "/DNT=1", "/D_KERNEL_MODE=1",
-            "/I$kmInc", "/I$kmCrt", "/I$kmShr", "/I$src"
+            "/D_ARM64_", "/D_WIN64", "/DNT=1",
+            "/I$kmInc", "/I$kmCrt", "/I$wdkShr", "/I$sdkShr", "/I$src"
           )
 
           foreach ($f in @("tissot_touch.c", "tissot_hw.c", "tissot_spmi.c", "tissot_vbus.c")) {
