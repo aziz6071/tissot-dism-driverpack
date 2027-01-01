@@ -1,9 +1,10 @@
 /*++
- * tissot_batt_spmi.c - Stage 3
+ * tissot_batt_spmi.c - Stage 3.1
  * Windows ARM64 Battery Class Miniport (battc.lib) untuk Xiaomi Mi A1 (tissot / MSM8953 / PMI8940 SID 2)
- * - Tetap melakukan auto-enable charging via SPMI Channels (0x02400000) saat USBIN terdeteksi
- * - Mendaftar ke battc.sys agar Windows menampilkan status Charging/Discharging & baterai secara native
- * - Menyimpan diagnostik ke Registry (SmbChgBefore, SmbChgAfter, FgRtPacked)
+ * - Auto-enable charging via SPMI Channels (0x02400000) saat USBIN terdeteksi
+ * - Baca status Charging/Discharging dari SMBCHG_USB_INT_RT_STS (0x1310)
+ * - Baca persentase baterai asli (SOC) dari FG PMI8950 SID 2 reg 0x4009 (ported dari TissotBootApp.c)
+ * - Simpan diagnostik ke Registry (SmbChgBefore, SmbChgAfter, FgRtPacked, LastSocPct)
  --*/
 
 #include <ntddk.h>
@@ -32,6 +33,7 @@
 #define SMBCHG_CMD_CHG_REG     0x1242U /* BIT0=OTG_EN, BIT1=CHG_DIS (active-low) */
 #define SMBCHG_USB_INT_RT_STS  0x1310U /* BIT2=USBIN_SRC_DET */
 #define SMBCHG_CMD_IL_REG      0x1340U /* BIT4=USBIN_SUSPEND */
+#define FG_SOC_MONOTONIC_REG   0x4009U /* Raw 0x00..0xFF -> 0..100% */
 #define FG_SOC_INT_RT_STS      0x4010U
 #define FG_BATT_INT_RT_STS     0x4110U
 
@@ -144,6 +146,41 @@ SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _I
     return STATUS_IO_TIMEOUT;
 }
 
+static BOOLEAN
+TissotReadSocPercent(_Inout_ PTISSOT_BATT_EXT Ctx, _Out_ PULONG OutSocPct)
+{
+    static const USHORT SocRegs[] = {
+        0x4009U, 0x4109U, 0x4209U, 0x4309U, 0x4409U,
+        0x400AU, 0x410AU, 0x440AU,
+        0x400BU, 0x410BU, 0x440BU
+    };
+    UCHAR raw = 0;
+    ULONG i;
+
+    if (OutSocPct == NULL) {
+        return FALSE;
+    }
+
+    /* Prioritas utama: PMI8950 SID 2 reg 0x4009 (raw 0x00..0xFF -> 0..100%) */
+    if (NT_SUCCESS(SpmiReadByte(Ctx, PMI_SID, FG_SOC_MONOTONIC_REG, &raw)) && raw > 0U) {
+        ULONG pct = ((ULONG)raw * 100U) / 255U;
+        if (pct > 100U) pct = 100U;
+        *OutSocPct = pct;
+        return TRUE;
+    }
+
+    /* Fallback: cek daftar register SOC langsung (nilai 1..100) */
+    for (i = 0; i < (sizeof(SocRegs) / sizeof(SocRegs[0])); i++) {
+        raw = 0;
+        if (NT_SUCCESS(SpmiReadByte(Ctx, PMI_SID, SocRegs[i], &raw)) && raw > 0U && raw <= 100U) {
+            *OutSocPct = (ULONG)raw;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 static VOID
 WriteDiagDword(_In_ PUNICODE_STRING RegPath, _In_ PCWSTR Name, _In_ ULONG Value)
 {
@@ -168,6 +205,7 @@ TissotSyncCharger(_Inout_ PTISSOT_BATT_EXT Ctx, _In_opt_ PUNICODE_STRING RegPath
 {
     UCHAR chgr = 0xFF, cmdChg = 0xFF, usbRt = 0xFF, cmdIl = 0xFF;
     UCHAR fgSoc = 0xFF, fgBatt = 0xFF;
+    ULONG socPct = 0xFF;
 
     (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CHGR_STS_REG, &chgr);
     (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
@@ -191,11 +229,13 @@ TissotSyncCharger(_Inout_ PTISSOT_BATT_EXT Ctx, _In_opt_ PUNICODE_STRING RegPath
     (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_IL_REG, &cmdIl);
     (VOID)SpmiReadByte(Ctx, PMI_SID, FG_SOC_INT_RT_STS, &fgSoc);
     (VOID)SpmiReadByte(Ctx, PMI_SID, FG_BATT_INT_RT_STS, &fgBatt);
+    (VOID)TissotReadSocPercent(Ctx, &socPct);
 
     if (RegPath != NULL) {
         ULONG after = ((ULONG)chgr << 24) | ((ULONG)cmdChg << 16) | ((ULONG)usbRt << 8) | cmdIl;
         WriteDiagDword(RegPath, L"SmbChgAfter", after);
         WriteDiagDword(RegPath, L"FgRtPacked", ((ULONG)fgSoc << 8) | fgBatt);
+        WriteDiagDword(RegPath, L"LastSocPct", socPct);
     }
 }
 
@@ -313,6 +353,7 @@ TissotQueryStatus(
     PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
     UCHAR usbRt = 0;
     BOOLEAN usbPresent = FALSE;
+    ULONG socPct = 0;
 
     if (BatteryTag != ctx->BatteryTag || BatteryStatus == NULL) {
         return STATUS_NO_SUCH_DEVICE;
@@ -325,7 +366,13 @@ TissotQueryStatus(
     BatteryStatus->PowerState = usbPresent
         ? (BATTERY_POWER_ON_LINE | BATTERY_CHARGING)
         : BATTERY_DISCHARGING;
-    BatteryStatus->Capacity = BATTERY_UNKNOWN_CAPACITY;
+
+    if (TissotReadSocPercent(ctx, &socPct)) {
+        BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * socPct) / 100U;
+    } else {
+        BatteryStatus->Capacity = BATTERY_UNKNOWN_CAPACITY;
+    }
+
     BatteryStatus->Voltage = DESIGN_VOLTAGE_MV;
     BatteryStatus->Rate = usbPresent ? 1000 : BATTERY_UNKNOWN_RATE;
 
