@@ -55,7 +55,7 @@
 #define TISSOT_BATT_TAG        1U
 #define DESIGN_CAPACITY_MWH    11400U
 #define DESIGN_VOLTAGE_MV      3800U
-#define POLL_INTERVAL_MS       500L
+#define POLL_INTERVAL_MS       1000L
 
 typedef struct _TISSOT_BATT_EXT {
     PVOID ClassHandle;
@@ -79,6 +79,7 @@ typedef struct _TISSOT_BATT_EXT {
     BOOLEAN LastCharging;
     ULONG LastNotifiedSoc;
     BOOLEAN HaveLastState;
+    KSPIN_LOCK SpmiLock;
 } TISSOT_BATT_EXT, *PTISSOT_BATT_EXT;
 
 static TISSOT_BATT_EXT g_Ctx;
@@ -116,12 +117,16 @@ SpmiReadByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _Ou
 {
     ULONG apid, cmd, t;
     PUCHAR chBase;
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
 
     if (OutVal == NULL || Ctx->ObsrvrVa == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    KeAcquireSpinLock(&Ctx->SpmiLock, &oldIrql);
     apid = SpmiFindApid(Ctx, Sid, Addr);
     if (apid >= SPMI_MAX_APID) {
+        KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
         return STATUS_NOT_FOUND;
     }
 
@@ -133,14 +138,17 @@ SpmiReadByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _Ou
         ULONG st = READ_REGISTER_ULONG((PULONG)(chBase + SPMI_STATUS_OFF));
         if ((st & SPMI_STATUS_DONE) != 0) {
             if ((st & SPMI_STATUS_ERR_MASK) != 0) {
-                return STATUS_IO_DEVICE_ERROR;
+                status = STATUS_IO_DEVICE_ERROR;
+            } else {
+                *OutVal = (UCHAR)(READ_REGISTER_ULONG((PULONG)(chBase + SPMI_RDATA0_OFF)) & 0xFFU);
+                status = STATUS_SUCCESS;
             }
-            *OutVal = (UCHAR)(READ_REGISTER_ULONG((PULONG)(chBase + SPMI_RDATA0_OFF)) & 0xFFU);
-            return STATUS_SUCCESS;
+            break;
         }
         KeStallExecutionProcessor(2);
     }
-    return STATUS_IO_TIMEOUT;
+    KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
+    return status;
 }
 
 static NTSTATUS
@@ -148,12 +156,16 @@ SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _I
 {
     ULONG apid, cmd, t;
     PUCHAR chBase;
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
 
     if (Ctx->ChnlsVa == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    KeAcquireSpinLock(&Ctx->SpmiLock, &oldIrql);
     apid = SpmiFindApid(Ctx, Sid, Addr);
     if (apid >= SPMI_MAX_APID) {
+        KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
         return STATUS_NOT_FOUND;
     }
 
@@ -165,14 +177,13 @@ SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _I
     for (t = 0; t < 2000; t++) {
         ULONG st = READ_REGISTER_ULONG((PULONG)(chBase + SPMI_STATUS_OFF));
         if ((st & SPMI_STATUS_DONE) != 0) {
-            if ((st & SPMI_STATUS_ERR_MASK) != 0) {
-                return STATUS_IO_DEVICE_ERROR;
-            }
-            return STATUS_SUCCESS;
+            status = ((st & SPMI_STATUS_ERR_MASK) != 0) ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+            break;
         }
         KeStallExecutionProcessor(2);
     }
-    return STATUS_IO_TIMEOUT;
+    KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
+    return status;
 }
 
 static BOOLEAN
@@ -389,10 +400,12 @@ TissotPollWorkRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
 
         if (!ctx->HaveLastState ||
             charging != ctx->LastCharging ||
-            socPct != ctx->LastNotifiedSoc) {
+            (socPct <= 100U && socPct != ctx->LastNotifiedSoc)) {
             ctx->HaveLastState = TRUE;
             ctx->LastCharging = charging;
-            ctx->LastNotifiedSoc = socPct;
+            if (socPct <= 100U) {
+                ctx->LastNotifiedSoc = socPct;
+            }
             (VOID)BatteryClassStatusNotify(ctx->ClassHandle);
         }
     }
@@ -528,8 +541,11 @@ TissotQueryStatus(
 
     if (TissotReadBatteryTelemetry(ctx, &socPct, &mv)) {
         BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * socPct) / 100U;
+    } else if (ctx->HaveValidSoc) {
+        BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * ctx->LastValidSoc) / 100U;
+        mv = ctx->LastValidMv;
     } else {
-        BatteryStatus->Capacity = BATTERY_UNKNOWN_CAPACITY;
+        BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * 50U) / 100U;
     }
 
     BatteryStatus->Voltage = mv;
@@ -640,6 +656,7 @@ TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDe
 
     ctx = (PTISSOT_BATT_EXT)fdo->DeviceExtension;
     RtlCopyMemory(ctx, &g_Ctx, sizeof(TISSOT_BATT_EXT));
+    KeInitializeSpinLock(&ctx->SpmiLock);
     ctx->SelfDevice = fdo;
     ctx->BatteryTag = TISSOT_BATT_TAG;
     ctx->LowerDevice = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
@@ -687,6 +704,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ULONG i;
 
     RtlZeroMemory(&g_Ctx, sizeof(g_Ctx));
+    KeInitializeSpinLock(&g_Ctx.SpmiLock);
     g_Ctx.BatteryTag = TISSOT_BATT_TAG;
 
     pa.QuadPart = SPMI_CORE_PA;
