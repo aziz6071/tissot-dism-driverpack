@@ -81,7 +81,6 @@ jobs:
             "$kmLib\ntoskrnl.lib",
             "$kmLib\hal.lib",
             "$kmLib\wdm.lib",
-            "$kmLib\bufferoverflowk.lib",
             "$kmLib\bufferoverflowfastfailk.lib"
           )
           if (Test-Path "$kmLib\vhfkm.lib") {
