@@ -35,7 +35,7 @@ jobs:
           echo "WDK_VER=$($wdk.Name)" >> $env:GITHUB_ENV
           echo "SDK_VER=$($sdk.Name)" >> $env:GITHUB_ENV
 
-      - name: Compile tissot_batt_spmi.sys (ARM64)
+      - name: Compile tissot_batt_spmi.sys & generate .cat (ARM64)
         shell: pwsh
         run: |
           $root = (Get-Location).Path
@@ -82,10 +82,20 @@ jobs:
             "/OUT:$out\tissot_batt_spmi.sys" "$out\tissot_batt_spmi.obj" @libs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          Get-Item "$out\tissot_batt_spmi.sys"
+          Copy-Item "$src\tissot_batt_spmi.inf" "$out\tissot_batt_spmi.inf"
+          $inf2cat = Get-ChildItem "$wdkBase\bin" -Recurse -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue |
+                     Select-Object -First 1 -ExpandProperty FullName
+          if ($inf2cat) {
+            & $inf2cat /driver:$out /os:10_VB_ARM64
+          } else {
+            Write-Warning "Inf2Cat.exe tidak ditemukan"
+          }
 
-      - name: Upload tissot_batt_spmi.sys artifact
+          Remove-Item "$out\*.obj" -ErrorAction SilentlyContinue
+          Get-ChildItem $out
+
+      - name: Upload tissot_batt_spmi package
         uses: actions/upload-artifact@v4
         with:
           name: tissot_batt_spmi-arm64
-          path: src/tissot-batt-spmi/out/tissot_batt_spmi.sys
+          path: src/tissot-batt-spmi/out/
