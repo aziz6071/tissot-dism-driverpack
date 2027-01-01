@@ -72,6 +72,7 @@ jobs:
             "$kmLib\ntoskrnl.lib",
             "$kmLib\hal.lib",
             "$kmLib\wdm.lib",
+            "$kmLib\battc.lib",
             "$kmLib\bufferoverflowfastfailk.lib"
           )
           if (Test-Path "$kmLib\libcntpr.lib") {

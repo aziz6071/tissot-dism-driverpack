@@ -1,12 +1,13 @@
 /*++
- * tissot_batt_spmi.c - Stage 2
- * WDM driver Windows ARM64 untuk Xiaomi Mi A1 (tissot / MSM8953 / PMI8940 SID 2)
- * - Baca status Charger & Fuel Gauge via SPMI Observer (0x02C00000)
- * - Tulis register Charger via SPMI Channels (0x02400000) untuk auto-enable charging
- * - Simpan diagnostik ke Registry (SmbChgBefore, SmbChgAfter, FgRtPacked)
+ * tissot_batt_spmi.c - Stage 3
+ * Windows ARM64 Battery Class Miniport (battc.lib) untuk Xiaomi Mi A1 (tissot / MSM8953 / PMI8940 SID 2)
+ * - Tetap melakukan auto-enable charging via SPMI Channels (0x02400000) saat USBIN terdeteksi
+ * - Mendaftar ke battc.sys agar Windows menampilkan status Charging/Discharging & baterai secara native
+ * - Menyimpan diagnostik ke Registry (SmbChgBefore, SmbChgAfter, FgRtPacked)
  --*/
 
 #include <ntddk.h>
+#include <batclass.h>
 
 #define SPMI_CORE_PA           0x0200F000UL
 #define SPMI_CORE_SIZE         0x00001000UL
@@ -34,38 +35,45 @@
 #define FG_SOC_INT_RT_STS      0x4010U
 #define FG_BATT_INT_RT_STS     0x4110U
 
-typedef struct _TISSOT_BATT_CTX {
+#define TISSOT_BATT_TAG        1U
+#define DESIGN_CAPACITY_MWH    11400U  /* ~3080mAh * 3.7V */
+#define DESIGN_VOLTAGE_MV      3800U
+
+typedef struct _TISSOT_BATT_EXT {
+    PVOID ClassHandle;
+    PDEVICE_OBJECT LowerDevice;
     PUCHAR CoreVa;
     PUCHAR ChnlsVa;
     PUCHAR ObsrvrVa;
     USHORT PpidMap[SPMI_MAX_APID];
     BOOLEAN Scanned;
-} TISSOT_BATT_CTX;
+    ULONG BatteryTag;
+} TISSOT_BATT_EXT, *PTISSOT_BATT_EXT;
 
-static TISSOT_BATT_CTX g_Ctx;
+static TISSOT_BATT_EXT g_Ctx;
 
 static VOID
-SpmiScanApids(VOID)
+SpmiScanApids(_Inout_ PTISSOT_BATT_EXT Ctx)
 {
     ULONG i;
-    if (g_Ctx.Scanned || g_Ctx.CoreVa == NULL) {
+    if (Ctx->Scanned || Ctx->CoreVa == NULL) {
         return;
     }
     for (i = 0; i < SPMI_MAX_APID; i++) {
-        ULONG reg = READ_REGISTER_ULONG((PULONG)(g_Ctx.CoreVa + SPMI_REG_CHNL(i)));
-        g_Ctx.PpidMap[i] = (USHORT)((reg >> 8) & 0xFFFU);
+        ULONG reg = READ_REGISTER_ULONG((PULONG)(Ctx->CoreVa + SPMI_REG_CHNL(i)));
+        Ctx->PpidMap[i] = (USHORT)((reg >> 8) & 0xFFFU);
     }
-    g_Ctx.Scanned = TRUE;
+    Ctx->Scanned = TRUE;
 }
 
 static ULONG
-SpmiFindApid(_In_ UCHAR Sid, _In_ USHORT Addr)
+SpmiFindApid(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr)
 {
     USHORT targetPpid = (USHORT)(((Sid & 0xFU) << 8) | ((Addr >> 8) & 0xFFU));
     ULONG apid;
-    SpmiScanApids();
+    SpmiScanApids(Ctx);
     for (apid = 0; apid < SPMI_MAX_APID; apid++) {
-        if (g_Ctx.PpidMap[apid] == targetPpid) {
+        if (Ctx->PpidMap[apid] == targetPpid) {
             return apid;
         }
     }
@@ -73,20 +81,20 @@ SpmiFindApid(_In_ UCHAR Sid, _In_ USHORT Addr)
 }
 
 static NTSTATUS
-SpmiReadByte(_In_ UCHAR Sid, _In_ USHORT Addr, _Out_ PUCHAR OutVal)
+SpmiReadByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _Out_ PUCHAR OutVal)
 {
     ULONG apid, cmd, t;
     PUCHAR chBase;
 
-    if (OutVal == NULL || g_Ctx.ObsrvrVa == NULL) {
+    if (OutVal == NULL || Ctx->ObsrvrVa == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    apid = SpmiFindApid(Sid, Addr);
+    apid = SpmiFindApid(Ctx, Sid, Addr);
     if (apid >= SPMI_MAX_APID) {
         return STATUS_NOT_FOUND;
     }
 
-    chBase = g_Ctx.ObsrvrVa + (0x8000UL * apid);
+    chBase = Ctx->ObsrvrVa + (0x8000UL * apid);
     cmd = (SPMI_OP_EXT_READL << 27) | (((ULONG)Addr & 0xFFU) << 4);
     WRITE_REGISTER_ULONG((PULONG)(chBase + SPMI_CMD_OFF), cmd);
 
@@ -105,20 +113,20 @@ SpmiReadByte(_In_ UCHAR Sid, _In_ USHORT Addr, _Out_ PUCHAR OutVal)
 }
 
 static NTSTATUS
-SpmiWriteByte(_In_ UCHAR Sid, _In_ USHORT Addr, _In_ UCHAR Val)
+SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _In_ UCHAR Val)
 {
     ULONG apid, cmd, t;
     PUCHAR chBase;
 
-    if (g_Ctx.ChnlsVa == NULL) {
+    if (Ctx->ChnlsVa == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    apid = SpmiFindApid(Sid, Addr);
+    apid = SpmiFindApid(Ctx, Sid, Addr);
     if (apid >= SPMI_MAX_APID) {
         return STATUS_NOT_FOUND;
     }
 
-    chBase = g_Ctx.ChnlsVa + (0x8000UL * apid);
+    chBase = Ctx->ChnlsVa + (0x8000UL * apid);
     WRITE_REGISTER_ULONG((PULONG)(chBase + SPMI_WDATA0_OFF), (ULONG)Val);
     cmd = (SPMI_OP_EXT_WRITEL << 27) | (((ULONG)Addr & 0xFFU) << 4);
     WRITE_REGISTER_ULONG((PULONG)(chBase + SPMI_CMD_OFF), cmd);
@@ -143,6 +151,9 @@ WriteDiagDword(_In_ PUNICODE_STRING RegPath, _In_ PCWSTR Name, _In_ ULONG Value)
     HANDLE hKey = NULL;
     UNICODE_STRING valName;
 
+    if (RegPath == NULL) {
+        return;
+    }
     InitializeObjectAttributes(&oa, RegPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(ZwCreateKey(&hKey, KEY_WRITE, &oa, 0, NULL, 0, NULL))) {
         RtlInitUnicodeString(&valName, Name);
@@ -153,32 +164,319 @@ WriteDiagDword(_In_ PUNICODE_STRING RegPath, _In_ PCWSTR Name, _In_ ULONG Value)
 }
 
 static VOID
+TissotSyncCharger(_Inout_ PTISSOT_BATT_EXT Ctx, _In_opt_ PUNICODE_STRING RegPath)
+{
+    UCHAR chgr = 0xFF, cmdChg = 0xFF, usbRt = 0xFF, cmdIl = 0xFF;
+    UCHAR fgSoc = 0xFF, fgBatt = 0xFF;
+
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CHGR_STS_REG, &chgr);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_USB_INT_RT_STS, &usbRt);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_IL_REG, &cmdIl);
+
+    if (RegPath != NULL) {
+        ULONG before = ((ULONG)chgr << 24) | ((ULONG)cmdChg << 16) | ((ULONG)usbRt << 8) | cmdIl;
+        WriteDiagDword(RegPath, L"SmbChgBefore", before);
+    }
+
+    if ((usbRt & (1U << 2)) != 0) {
+        UCHAR newIl  = (UCHAR)(cmdIl  & ~(1U << 4));
+        UCHAR newChg = (UCHAR)(cmdChg & ~((1U << 0) | (1U << 1)));
+        (VOID)SpmiWriteByte(Ctx, PMI_SID, SMBCHG_CMD_IL_REG, newIl);
+        (VOID)SpmiWriteByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG, newChg);
+    }
+
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CHGR_STS_REG, &chgr);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_IL_REG, &cmdIl);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, FG_SOC_INT_RT_STS, &fgSoc);
+    (VOID)SpmiReadByte(Ctx, PMI_SID, FG_BATT_INT_RT_STS, &fgBatt);
+
+    if (RegPath != NULL) {
+        ULONG after = ((ULONG)chgr << 24) | ((ULONG)cmdChg << 16) | ((ULONG)usbRt << 8) | cmdIl;
+        WriteDiagDword(RegPath, L"SmbChgAfter", after);
+        WriteDiagDword(RegPath, L"FgRtPacked", ((ULONG)fgSoc << 8) | fgBatt);
+    }
+}
+
+/* --- Battery Class Miniport Callbacks --- */
+
+static NTSTATUS
+TissotQueryTag(_In_ PVOID Context, _Out_ PULONG BatteryTag)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
+    if (ctx == NULL || BatteryTag == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *BatteryTag = ctx->BatteryTag;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+TissotQueryInformation(
+    _In_ PVOID Context,
+    _In_ ULONG BatteryTag,
+    _In_ BATTERY_QUERY_INFORMATION_LEVEL Level,
+    _In_ LONG AtRate,
+    _Out_writes_bytes_(BufferLength) PVOID Buffer,
+    _In_ ULONG BufferLength,
+    _Out_ PULONG ReturnedLength
+)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
+    UNREFERENCED_PARAMETER(AtRate);
+
+    if (BatteryTag != ctx->BatteryTag || ReturnedLength == NULL) {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
+    switch (Level) {
+    case BatteryInformation:
+        if (BufferLength < sizeof(BATTERY_INFORMATION)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        {
+            PBATTERY_INFORMATION info = (PBATTERY_INFORMATION)Buffer;
+            RtlZeroMemory(info, sizeof(*info));
+            info->Capabilities = BATTERY_SYSTEM_BATTERY;
+            info->Technology = 1;
+            info->Chemistry[0] = 'L';
+            info->Chemistry[1] = 'I';
+            info->Chemistry[2] = 'O';
+            info->Chemistry[3] = 'N';
+            info->DesignedCapacity = DESIGN_CAPACITY_MWH;
+            info->FullChargedCapacity = DESIGN_CAPACITY_MWH;
+            info->DefaultAlert1 = 340;
+            info->DefaultAlert2 = 1140;
+            info->CriticalBias = 0;
+            info->CycleCount = 0;
+            *ReturnedLength = sizeof(*info);
+        }
+        return STATUS_SUCCESS;
+
+    case BatteryGranularityInformation:
+        if (BufferLength < sizeof(BATTERY_REPORTING_SCALE)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        {
+            PBATTERY_REPORTING_SCALE scale = (PBATTERY_REPORTING_SCALE)Buffer;
+            scale->Granularity = 1;
+            scale->Capacity = DESIGN_CAPACITY_MWH;
+            *ReturnedLength = sizeof(*scale);
+        }
+        return STATUS_SUCCESS;
+
+    case BatteryEstimatedTime:
+        if (BufferLength < sizeof(ULONG)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        *(PULONG)Buffer = BATTERY_UNKNOWN_TIME;
+        *ReturnedLength = sizeof(ULONG);
+        return STATUS_SUCCESS;
+
+    case BatteryDeviceName:
+        if (BufferLength < sizeof(L"BM36")) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlCopyMemory(Buffer, L"BM36", sizeof(L"BM36"));
+        *ReturnedLength = sizeof(L"BM36");
+        return STATUS_SUCCESS;
+
+    case BatteryManufactureName:
+        if (BufferLength < sizeof(L"Xiaomi")) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlCopyMemory(Buffer, L"Xiaomi", sizeof(L"Xiaomi"));
+        *ReturnedLength = sizeof(L"Xiaomi");
+        return STATUS_SUCCESS;
+
+    case BatterySerialNumber:
+        if (BufferLength < sizeof(L"0001")) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlCopyMemory(Buffer, L"0001", sizeof(L"0001"));
+        *ReturnedLength = sizeof(L"0001");
+        return STATUS_SUCCESS;
+
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+static NTSTATUS
+TissotQueryStatus(
+    _In_ PVOID Context,
+    _In_ ULONG BatteryTag,
+    _Out_ PBATTERY_STATUS BatteryStatus
+)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
+    UCHAR usbRt = 0;
+    BOOLEAN usbPresent = FALSE;
+
+    if (BatteryTag != ctx->BatteryTag || BatteryStatus == NULL) {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
+    if (NT_SUCCESS(SpmiReadByte(ctx, PMI_SID, SMBCHG_USB_INT_RT_STS, &usbRt))) {
+        usbPresent = ((usbRt & (1U << 2)) != 0);
+    }
+
+    BatteryStatus->PowerState = usbPresent
+        ? (BATTERY_POWER_ON_LINE | BATTERY_CHARGING)
+        : BATTERY_DISCHARGING;
+    BatteryStatus->Capacity = BATTERY_UNKNOWN_CAPACITY;
+    BatteryStatus->Voltage = DESIGN_VOLTAGE_MV;
+    BatteryStatus->Rate = usbPresent ? 1000 : BATTERY_UNKNOWN_RATE;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+TissotSetStatusNotify(
+    _In_ PVOID Context,
+    _In_ ULONG BatteryTag,
+    _In_ PBATTERY_NOTIFY BatteryNotify
+)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(BatteryTag);
+    UNREFERENCED_PARAMETER(BatteryNotify);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS
+TissotDisableStatusNotify(_In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS
+TissotSetInformation(
+    _In_ PVOID Context,
+    _In_ ULONG BatteryTag,
+    _In_ BATTERY_SET_INFORMATION_LEVEL Level,
+    _In_opt_ PVOID Buffer
+)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(BatteryTag);
+    UNREFERENCED_PARAMETER(Level);
+    UNREFERENCED_PARAMETER(Buffer);
+    return STATUS_NOT_SUPPORTED;
+}
+
+/* --- WDM / PnP / Power Dispatch --- */
+
+static VOID
+BattUnmapSpmi(_Inout_ PTISSOT_BATT_EXT Ctx)
+{
+    if (Ctx->ObsrvrVa != NULL) {
+        MmUnmapIoSpace(Ctx->ObsrvrVa, SPMI_OBSRVR_SIZE);
+        Ctx->ObsrvrVa = NULL;
+    }
+    if (Ctx->ChnlsVa != NULL) {
+        MmUnmapIoSpace(Ctx->ChnlsVa, SPMI_CHNLS_SIZE);
+        Ctx->ChnlsVa = NULL;
+    }
+    if (Ctx->CoreVa != NULL) {
+        MmUnmapIoSpace(Ctx->CoreVa, SPMI_CORE_SIZE);
+        Ctx->CoreVa = NULL;
+    }
+}
+
+static VOID
 BattUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
-    if (g_Ctx.ObsrvrVa != NULL) {
-        MmUnmapIoSpace(g_Ctx.ObsrvrVa, SPMI_OBSRVR_SIZE);
-        g_Ctx.ObsrvrVa = NULL;
+    BattUnmapSpmi(&g_Ctx);
+}
+
+static NTSTATUS
+TissotDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)DeviceObject->DeviceExtension;
+    NTSTATUS status = BatteryClassIoctl(ctx->ClassHandle, Irp);
+    if (status == STATUS_NOT_SUPPORTED) {
+        Irp->IoStatus.Status = status;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
     }
-    if (g_Ctx.ChnlsVa != NULL) {
-        MmUnmapIoSpace(g_Ctx.ChnlsVa, SPMI_CHNLS_SIZE);
-        g_Ctx.ChnlsVa = NULL;
+    return status;
+}
+
+static NTSTATUS
+TissotDispatchPass(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)DeviceObject->DeviceExtension;
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(ctx->LowerDevice, Irp);
+}
+
+static NTSTATUS
+TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    PDEVICE_OBJECT fdo = NULL;
+    PTISSOT_BATT_EXT ctx;
+    BATTERY_MINIPORT_INFO bmi;
+    NTSTATUS status;
+
+    status = IoCreateDevice(
+        DriverObject,
+        sizeof(TISSOT_BATT_EXT),
+        NULL,
+        FILE_DEVICE_BATTERY,
+        FILE_DEVICE_SECURE_OPEN,
+        FALSE,
+        &fdo
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-    if (g_Ctx.CoreVa != NULL) {
-        MmUnmapIoSpace(g_Ctx.CoreVa, SPMI_CORE_SIZE);
-        g_Ctx.CoreVa = NULL;
+
+    ctx = (PTISSOT_BATT_EXT)fdo->DeviceExtension;
+    RtlCopyMemory(ctx, &g_Ctx, sizeof(TISSOT_BATT_EXT));
+    ctx->BatteryTag = TISSOT_BATT_TAG;
+    ctx->LowerDevice = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
+    if (ctx->LowerDevice == NULL) {
+        IoDeleteDevice(fdo);
+        return STATUS_NO_SUCH_DEVICE;
     }
+
+    RtlZeroMemory(&bmi, sizeof(bmi));
+    bmi.MajorVersion = BATTERY_CLASS_MAJOR_VERSION;
+    bmi.MinorVersion = BATTERY_CLASS_MINOR_VERSION;
+    bmi.Context = ctx;
+    bmi.QueryTag = TissotQueryTag;
+    bmi.QueryInformation = TissotQueryInformation;
+    bmi.SetInformation = TissotSetInformation;
+    bmi.QueryStatus = TissotQueryStatus;
+    bmi.SetStatusNotify = TissotSetStatusNotify;
+    bmi.DisableStatusNotify = TissotDisableStatusNotify;
+    bmi.Pdo = PhysicalDeviceObject;
+    bmi.DeviceName = NULL;
+
+    status = BatteryClassInitializeDevice(&bmi, &ctx->ClassHandle);
+    if (!NT_SUCCESS(status)) {
+        IoDetachDevice(ctx->LowerDevice);
+        IoDeleteDevice(fdo);
+        return status;
+    }
+
+    fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
+    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     PHYSICAL_ADDRESS pa;
-    UCHAR chgr = 0xFF, cmdChg = 0xFF, usbRt = 0xFF, cmdIl = 0xFF;
-    UCHAR fgSoc = 0xFF, fgBatt = 0xFF;
+    ULONG i;
 
     RtlZeroMemory(&g_Ctx, sizeof(g_Ctx));
-    DriverObject->DriverUnload = BattUnload;
+    g_Ctx.BatteryTag = TISSOT_BATT_TAG;
 
     pa.QuadPart = SPMI_CORE_PA;
     g_Ctx.CoreVa = (PUCHAR)MmMapIoSpace(pa, SPMI_CORE_SIZE, MmNonCached);
@@ -188,39 +486,18 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     g_Ctx.ObsrvrVa = (PUCHAR)MmMapIoSpace(pa, SPMI_OBSRVR_SIZE, MmNonCached);
 
     if (g_Ctx.CoreVa == NULL || g_Ctx.ChnlsVa == NULL || g_Ctx.ObsrvrVa == NULL) {
-        BattUnload(DriverObject);
+        BattUnmapSpmi(&g_Ctx);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_CHGR_STS_REG, &chgr);
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_USB_INT_RT_STS, &usbRt);
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_CMD_IL_REG, &cmdIl);
+    TissotSyncCharger(&g_Ctx, RegistryPath);
 
-    if (RegistryPath != NULL) {
-        ULONG before = ((ULONG)chgr << 24) | ((ULONG)cmdChg << 16) | ((ULONG)usbRt << 8) | cmdIl;
-        WriteDiagDword(RegistryPath, L"SmbChgBefore", before);
+    for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
+        DriverObject->MajorFunction[i] = TissotDispatchPass;
     }
-
-    /* Jika USBIN_SRC_DET aktif (BIT2), pastikan USBIN tidak suspend & charging ON */
-    if ((usbRt & (1U << 2)) != 0) {
-        UCHAR newIl  = (UCHAR)(cmdIl  & ~(1U << 4));            /* Clear USBIN_SUSPEND */
-        UCHAR newChg = (UCHAR)(cmdChg & ~((1U << 0) | (1U << 1))); /* OTG_EN=0, CHG_DIS=0 */
-        (VOID)SpmiWriteByte(PMI_SID, SMBCHG_CMD_IL_REG, newIl);
-        (VOID)SpmiWriteByte(PMI_SID, SMBCHG_CMD_CHG_REG, newChg);
-    }
-
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_CHGR_STS_REG, &chgr);
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
-    (VOID)SpmiReadByte(PMI_SID, SMBCHG_CMD_IL_REG, &cmdIl);
-    (VOID)SpmiReadByte(PMI_SID, FG_SOC_INT_RT_STS, &fgSoc);
-    (VOID)SpmiReadByte(PMI_SID, FG_BATT_INT_RT_STS, &fgBatt);
-
-    if (RegistryPath != NULL) {
-        ULONG after = ((ULONG)chgr << 24) | ((ULONG)cmdChg << 16) | ((ULONG)usbRt << 8) | cmdIl;
-        WriteDiagDword(RegistryPath, L"SmbChgAfter", after);
-        WriteDiagDword(RegistryPath, L"FgRtPacked", ((ULONG)fgSoc << 8) | fgBatt);
-    }
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = TissotDeviceControl;
+    DriverObject->DriverExtension->AddDevice = TissotAddDevice;
+    DriverObject->DriverUnload = BattUnload;
 
     return STATUS_SUCCESS;
 }
