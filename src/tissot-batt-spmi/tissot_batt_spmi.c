@@ -55,7 +55,7 @@
 #define TISSOT_BATT_TAG        1U
 #define DESIGN_CAPACITY_MWH    11400U
 #define DESIGN_VOLTAGE_MV      3800U
-#define POLL_INTERVAL_MS       1000L
+#define POLL_INTERVAL_MS       500L
 
 typedef struct _TISSOT_BATT_EXT {
     PVOID ClassHandle;
@@ -117,24 +117,21 @@ SpmiReadByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _Ou
 {
     ULONG apid, cmd, t;
     PUCHAR chBase;
-    KIRQL oldIrql;
     NTSTATUS status = STATUS_IO_TIMEOUT;
 
     if (OutVal == NULL || Ctx->ObsrvrVa == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    KeAcquireSpinLock(&Ctx->SpmiLock, &oldIrql);
     apid = SpmiFindApid(Ctx, Sid, Addr);
     if (apid >= SPMI_MAX_APID) {
-        KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
-        return STATUS_NOT_FOUND;
+            return STATUS_NOT_FOUND;
     }
 
     chBase = Ctx->ObsrvrVa + (0x8000UL * apid);
     cmd = (SPMI_OP_EXT_READL << 27) | (((ULONG)Addr & 0xFFU) << 4);
     WRITE_REGISTER_ULONG((PULONG)(chBase + SPMI_CMD_OFF), cmd);
 
-    for (t = 0; t < 2000; t++) {
+    for (t = 0; t < 300; t++) {
         ULONG st = READ_REGISTER_ULONG((PULONG)(chBase + SPMI_STATUS_OFF));
         if ((st & SPMI_STATUS_DONE) != 0) {
             if ((st & SPMI_STATUS_ERR_MASK) != 0) {
@@ -147,7 +144,6 @@ SpmiReadByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _Ou
         }
         KeStallExecutionProcessor(2);
     }
-    KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
     return status;
 }
 
@@ -156,17 +152,14 @@ SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _I
 {
     ULONG apid, cmd, t;
     PUCHAR chBase;
-    KIRQL oldIrql;
     NTSTATUS status = STATUS_IO_TIMEOUT;
 
     if (Ctx->ChnlsVa == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    KeAcquireSpinLock(&Ctx->SpmiLock, &oldIrql);
     apid = SpmiFindApid(Ctx, Sid, Addr);
     if (apid >= SPMI_MAX_APID) {
-        KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
-        return STATUS_NOT_FOUND;
+            return STATUS_NOT_FOUND;
     }
 
     chBase = Ctx->ChnlsVa + (0x8000UL * apid);
@@ -174,7 +167,7 @@ SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _I
     cmd = (SPMI_OP_EXT_WRITEL << 27) | (((ULONG)Addr & 0xFFU) << 4);
     WRITE_REGISTER_ULONG((PULONG)(chBase + SPMI_CMD_OFF), cmd);
 
-    for (t = 0; t < 2000; t++) {
+    for (t = 0; t < 300; t++) {
         ULONG st = READ_REGISTER_ULONG((PULONG)(chBase + SPMI_STATUS_OFF));
         if ((st & SPMI_STATUS_DONE) != 0) {
             status = ((st & SPMI_STATUS_ERR_MASK) != 0) ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
@@ -182,7 +175,6 @@ SpmiWriteByte(_Inout_ PTISSOT_BATT_EXT Ctx, _In_ UCHAR Sid, _In_ USHORT Addr, _I
         }
         KeStallExecutionProcessor(2);
     }
-    KeReleaseSpinLock(&Ctx->SpmiLock, oldIrql);
     return status;
 }
 
@@ -398,9 +390,8 @@ TissotPollWorkRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
         charging = TissotIsChargingNow(ctx);
         (VOID)TissotReadBatteryTelemetry(ctx, &socPct, &mv);
 
-        if (!ctx->HaveLastState ||
-            charging != ctx->LastCharging ||
-            (socPct <= 100U && socPct != ctx->LastNotifiedSoc)) {
+        if (!ctx->HaveLastState || charging != ctx->LastCharging ||
+            (socPct > 0U && socPct <= 100U && socPct != ctx->LastNotifiedSoc)) {
             ctx->HaveLastState = TRUE;
             ctx->LastCharging = charging;
             if (socPct <= 100U) {
@@ -690,8 +681,8 @@ TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDe
     ctx->PollWorkItem = IoAllocateWorkItem(fdo);
     KeInitializeDpc(&ctx->PollDpc, TissotPollDpcRoutine, ctx);
     KeInitializeTimer(&ctx->PollTimer);
-    UNREFERENCED_PARAMETER(dueTime);
-    /* Stage 3.6: Timer polling dinonaktifkan sementara untuk mencegah macet ikon X di battc.sys */
+    dueTime.QuadPart = -10000LL * POLL_INTERVAL_MS;
+    KeSetTimerEx(&ctx->PollTimer, dueTime, POLL_INTERVAL_MS, &ctx->PollDpc);
 
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
