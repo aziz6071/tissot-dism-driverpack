@@ -1,17 +1,12 @@
 ; tissot_touch.inf
-;
-; Driver touch FocalTech FT5435 untuk Xiaomi Mi A1 (tissot / MSM8953).
-;
-; Hardware ID sengaja memakai FTSC5435 (bukan FTTS8719) supaya driver lama
-; FocalTechTouch.sys - yang terbukti tidak punya jalur I2C dan membuat mesin
-; hang saat start device - tidak ikut ter-bind ke node ini.
+; Driver touch FocalTech FT5435 untuk Xiaomi Mi A1 (tissot / MSM8953) + VHF.
 
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
-DriverVer   = 11/30/2026,1.0.0.0
+DriverVer   = 01/01/2027,1.1.0.0
 CatalogFile = tissot_touch.cat
 PnpLockDown = 1
 
@@ -37,12 +32,24 @@ ExcludeFromSelect = *
 
 [Tissot_Device.NT]
 CopyFiles = Drivers_Dir
+Include   = vhf.inf
+Needs     = VHF_LowerFilter
+
+[Tissot_Device.NT.HW]
+AddReg = Tissot_Device_AddReg
+Include = vhf.inf
+Needs   = VHF_LowerFilter.HW
+
+[Tissot_Device_AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
 
 [Drivers_Dir]
 tissot_touch.sys
 
 [Tissot_Device.NT.Services]
 AddService = tissottouch, %SPSVCINST_ASSOCSERVICE%, Tissot_Service
+Include    = vhf.inf
+Needs      = VHF_LowerFilter.Services
 
 [Tissot_Service]
 DisplayName   = %ServiceDesc%
