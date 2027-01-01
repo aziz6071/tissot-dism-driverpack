@@ -17,6 +17,8 @@
 --*/
 
 #include "tissot_touch.h"
+#include <vhf.h>
+#include "ft5435_hid_descriptor.h"
 
 /* ==================================================================== registry */
 
@@ -1223,7 +1225,164 @@ TissotStandaloneProbe(_In_ PUNICODE_STRING ServicesPath)
 typedef struct _DEVICE_CONTEXT {
     TISSOT_DEVICE   Hw;
     PDEVICE_OBJECT  LowerDevice;
+    VHFHANDLE       VhfHandle;
+    PKTHREAD        PollThread;
+    volatile LONG   StopPolling;
+    ULONG           ActiveMask;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+
+static NTSTATUS
+TissotSyncCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_ PVOID Context
+)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static VOID
+TissotTouchPollThread(_In_ PVOID Context)
+{
+    PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)Context;
+    LARGE_INTEGER delay;
+    UCHAR buf[2 + 6 * FT5435_MAX_CONTACTS];
+    FT5435_HID_REPORT report;
+    HID_XFER_PACKET packet;
+
+    delay.QuadPart = -100000LL; /* 10 ms (~100 Hz) */
+
+    while (InterlockedCompareExchange(&ctx->StopPolling, 0, 0) == 0) {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+
+        if (ctx->Hw.Tlmm == NULL || ctx->VhfHandle == NULL) {
+            continue;
+        }
+
+        RtlZeroMemory(buf, sizeof(buf));
+        if (!NT_SUCCESS(TissotI2cReadBlock(&ctx->Hw, 0x02, buf, sizeof(buf)))) {
+            continue;
+        }
+
+        UCHAR numPoints = buf[0] & 0x0F;
+        if (numPoints > FT5435_MAX_CONTACTS) {
+            numPoints = FT5435_MAX_CONTACTS;
+        }
+
+        ULONG newMask = 0;
+        RtlZeroMemory(&report, sizeof(report));
+        report.ReportId = 1;
+
+        for (UCHAR i = 0; i < numPoints; i++) {
+            const UCHAR *pt = &buf[1 + i * 6];
+            UCHAR eventFlag = (pt[0] >> 6) & 0x03;
+            UCHAR touchId   = (pt[2] >> 4) & 0x0F;
+            USHORT x = ((USHORT)(pt[0] & 0x0F) << 8) | pt[1];
+            USHORT y = ((USHORT)(pt[2] & 0x0F) << 8) | pt[3];
+
+            if (touchId >= FT5435_MAX_CONTACTS) {
+                continue;
+            }
+            if (eventFlag == 0x01) { /* Lift up */
+                continue;
+            }
+            if (x > FT5435_LOGICAL_MAX_X) x = FT5435_LOGICAL_MAX_X;
+            if (y > FT5435_LOGICAL_MAX_Y) y = FT5435_LOGICAL_MAX_Y;
+
+            report.Contacts[touchId].TipSwitch = 1;
+            report.Contacts[touchId].ContactId = touchId;
+            report.Contacts[touchId].X = x;
+            report.Contacts[touchId].Y = y;
+            newMask |= (1UL << touchId);
+        }
+
+        /* Kirim report hanya jika ada sentuhan aktif atau baru saja dilepas */
+        if (newMask != 0 || ctx->ActiveMask != 0) {
+            UCHAR count = 0;
+            for (UCHAR id = 0; id < FT5435_MAX_CONTACTS; id++) {
+                if ((newMask & (1UL << id)) != 0 || (ctx->ActiveMask & (1UL << id)) != 0) {
+                    count++;
+                }
+            }
+            report.ContactCount = count;
+            ctx->ActiveMask = newMask;
+
+            packet.reportBuffer = (PUCHAR)&report;
+            packet.reportBufferLen = sizeof(report);
+            packet.reportId = report.ReportId;
+            VhfReadReportSubmit(ctx->VhfHandle, &packet);
+        }
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS
+TissotVhfStart(_Inout_ PDEVICE_CONTEXT ctx, _In_ PDEVICE_OBJECT DeviceObject)
+{
+    VHF_CONFIG vhfConfig;
+    NTSTATUS status;
+    HANDLE threadHandle = NULL;
+
+    VHF_CONFIG_INIT(&vhfConfig,
+                    DeviceObject,
+                    sizeof(g_Ft5435HidReportDescriptor),
+                    (PUCHAR)g_Ft5435HidReportDescriptor);
+    vhfConfig.VendorID = 0x2808;
+    vhfConfig.ProductID = 0x5435;
+    vhfConfig.VersionNumber = 0x0001;
+
+    status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
+    if (!NT_SUCCESS(status)) {
+        ctx->VhfHandle = NULL;
+        return status;
+    }
+
+    status = VhfStart(ctx->VhfHandle);
+    if (!NT_SUCCESS(status)) {
+        VhfDelete(ctx->VhfHandle, TRUE);
+        ctx->VhfHandle = NULL;
+        return status;
+    }
+
+    InterlockedExchange(&ctx->StopPolling, 0);
+    status = PsCreateSystemThread(&threadHandle,
+                                  THREAD_ALL_ACCESS,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  TissotTouchPollThread,
+                                  ctx);
+    if (NT_SUCCESS(status)) {
+        ObReferenceObjectByHandle(threadHandle,
+                                  THREAD_ALL_ACCESS,
+                                  *PsThreadType,
+                                  KernelMode,
+                                  (PVOID *)&ctx->PollThread,
+                                  NULL);
+        ZwClose(threadHandle);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static VOID
+TissotVhfStop(_Inout_ PDEVICE_CONTEXT ctx)
+{
+    if (ctx->PollThread != NULL) {
+        InterlockedExchange(&ctx->StopPolling, 1);
+        KeWaitForSingleObject(ctx->PollThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(ctx->PollThread);
+        ctx->PollThread = NULL;
+    }
+    if (ctx->VhfHandle != NULL) {
+        VhfDelete(ctx->VhfHandle, TRUE);
+        ctx->VhfHandle = NULL;
+    }
+}
 
 static VOID
 TissotCleanup(_Inout_ PTISSOT_DEVICE Dev)
@@ -1243,16 +1402,27 @@ TissotDispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
     switch (irpSp->MinorFunction) {
 
-    case IRP_MN_START_DEVICE:
-        /*
-         * START_DEVICE selalu di PASSIVE_LEVEL, jadi aman memanggil
-         * ZwCreateKey / MmMapIoSpaceEx / KeStallExecutionProcessor.
-         */
-        TissotProbe(&ctx->Hw);
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(ctx->LowerDevice, Irp);
+    case IRP_MN_START_DEVICE: {
+        KEVENT doneEvent;
+        KeInitializeEvent(&doneEvent, NotificationEvent, FALSE);
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, TissotSyncCompletion, &doneEvent, TRUE, TRUE, TRUE);
+        status = IoCallDriver(ctx->LowerDevice, Irp);
+        if (status == STATUS_PENDING) {
+            KeWaitForSingleObject(&doneEvent, Executive, KernelMode, FALSE, NULL);
+            status = Irp->IoStatus.Status;
+        }
+        if (NT_SUCCESS(status)) {
+            TissotProbe(&ctx->Hw);
+            TissotVhfStart(ctx, DeviceObject);
+        }
+        Irp->IoStatus.Status = status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
+    }
 
     case IRP_MN_REMOVE_DEVICE:
+        TissotVhfStop(ctx);
         TissotCleanup(&ctx->Hw);
         IoSkipCurrentIrpStackLocation(Irp);
         status = IoCallDriver(ctx->LowerDevice, Irp);
