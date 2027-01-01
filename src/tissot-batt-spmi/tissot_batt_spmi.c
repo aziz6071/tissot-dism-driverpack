@@ -531,7 +531,8 @@ TissotQueryStatus(
     BOOLEAN charging;
     ULONG socPct = 0, mv = DESIGN_VOLTAGE_MV;
 
-    if (BatteryTag != ctx->BatteryTag || BatteryStatus == NULL) return STATUS_NO_SUCH_DEVICE;
+    if (BatteryStatus == NULL) return STATUS_INVALID_PARAMETER;
+    if (BatteryTag != ctx->BatteryTag) return STATUS_NO_SUCH_DEVICE;
 
     charging = TissotIsChargingNow(ctx);
 
@@ -689,8 +690,8 @@ TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDe
     ctx->PollWorkItem = IoAllocateWorkItem(fdo);
     KeInitializeDpc(&ctx->PollDpc, TissotPollDpcRoutine, ctx);
     KeInitializeTimer(&ctx->PollTimer);
-    dueTime.QuadPart = -10000LL * POLL_INTERVAL_MS;
-    KeSetTimerEx(&ctx->PollTimer, dueTime, POLL_INTERVAL_MS, &ctx->PollDpc);
+    UNREFERENCED_PARAMETER(dueTime);
+    /* Stage 3.6: Timer polling dinonaktifkan sementara untuk mencegah macet ikon X di battc.sys */
 
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
