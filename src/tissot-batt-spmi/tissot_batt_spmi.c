@@ -65,6 +65,9 @@ typedef struct _TISSOT_BATT_EXT {
     USHORT PpidMap[SPMI_MAX_APID];
     BOOLEAN Scanned;
     ULONG BatteryTag;
+    ULONG LastValidSoc;
+    ULONG LastValidMv;
+    BOOLEAN HaveValidSoc;
 } TISSOT_BATT_EXT, *PTISSOT_BATT_EXT;
 
 static TISSOT_BATT_EXT g_Ctx;
@@ -201,9 +204,9 @@ TissotReadBatteryTelemetry(_Inout_ PTISSOT_BATT_EXT Ctx, _Out_ PULONG OutSocPct,
     ULONG mv = DESIGN_VOLTAGE_MV;
     ULONG i, b, o;
 
-    /* 0. Prioritas utama: PMI8950 SID 2 reg 0x4009 (raw 0x00..0xFF -> 0..100%) */
+    /* 0. Prioritas utama: PMI8950 SID 2 reg 0x4009 (selaras TissotBootApp.c: 1..100 langsung, >100 skala /255) */
     if (NT_SUCCESS(SpmiReadByte(Ctx, PMI_SID, FG_SOC_MONOTONIC_REG, &raw)) && raw > 0U && raw < 0xFFU) {
-        soc = ((ULONG)raw * 100U) / 255U;
+        soc = (raw <= 100U) ? (ULONG)raw : (((ULONG)raw * 100U) / 255U);
     }
 
     /* 1. Cek register SOC langsung PMI8950 (nilai 1..100) */
@@ -261,11 +264,20 @@ TissotReadBatteryTelemetry(_Inout_ PTISSOT_BATT_EXT Ctx, _Out_ PULONG OutSocPct,
     }
 
 done:
-    if (OutMv != NULL) *OutMv = mv;
     if (soc <= 100U) {
+        Ctx->LastValidSoc = soc;
+        Ctx->LastValidMv = mv;
+        Ctx->HaveValidSoc = TRUE;
+        if (OutMv != NULL) *OutMv = mv;
         *OutSocPct = soc;
         return TRUE;
     }
+    if (Ctx->HaveValidSoc) {
+        if (OutMv != NULL) *OutMv = Ctx->LastValidMv;
+        *OutSocPct = Ctx->LastValidSoc;
+        return TRUE;
+    }
+    if (OutMv != NULL) *OutMv = mv;
     return FALSE;
 }
 
@@ -283,10 +295,10 @@ TissotIsChargingNow(_Inout_ PTISSOT_BATT_EXT Ctx)
     otgBoost = (cmdChg != 0xFFU) && ((cmdChg & SMBCHG_OTG_EN_BIT) != 0U);
     chgEnabled = (cmdChg != 0xFFU) && ((cmdChg & SMBCHG_CHG_DIS_BIT) == 0U);
 
-    chargerPresent =
-        ((typecRt != 0xFFU) && ((typecRt & TYPEC_UFP_DETECT_BIT) != 0U)) ||
-        (!otgBoost && (usbRt != 0xFFU) && ((usbRt & SMBCHG_USBIN_SRC_BIT) != 0U));
+    UNREFERENCED_PARAMETER(typecRt);
+    UNREFERENCED_PARAMETER(chgEnabled);
 
+    chargerPresent = (!otgBoost && (usbRt != 0xFFU) && ((usbRt & SMBCHG_USBIN_SRC_BIT) != 0U));
     if (!chargerPresent) {
         return FALSE;
     }
@@ -294,7 +306,7 @@ TissotIsChargingNow(_Inout_ PTISSOT_BATT_EXT Ctx)
     chgActive = (chgr != 0xFFU) && ((chgr & SMBCHG_CHGR_TYPE_MASK) != 0U);
     hasUvOv   = (usbRt != 0xFFU) && ((usbRt & (SMBCHG_USBIN_UV_BIT | SMBCHG_USBIN_OV_BIT)) != 0U);
 
-    return (!hasUvOv && (chgActive || chgEnabled));
+    return (!hasUvOv && chgActive);
 }
 
 static VOID
