@@ -520,28 +520,23 @@ TissotQueryStatus(
 {
     PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
     BOOLEAN charging;
-    ULONG socPct = 0, mv = DESIGN_VOLTAGE_MV;
+    ULONG socPct;
+    ULONG mv;
 
     if (BatteryStatus == NULL) return STATUS_INVALID_PARAMETER;
     if (BatteryTag != ctx->BatteryTag) return STATUS_NO_SUCH_DEVICE;
 
-    charging = TissotIsChargingNow(ctx);
+    /* Baca langsung dari cache yang di-update oleh PollWorkRoutine (zero SPMI contention) */
+    charging = ctx->HaveLastState ? ctx->LastCharging : FALSE;
+    socPct   = ctx->HaveValidSoc  ? ctx->LastValidSoc : 50U;
+    mv       = ctx->HaveValidSoc  ? ctx->LastValidMv  : DESIGN_VOLTAGE_MV;
 
     BatteryStatus->PowerState = charging
         ? (BATTERY_POWER_ON_LINE | BATTERY_CHARGING)
         : BATTERY_DISCHARGING;
-
-    if (TissotReadBatteryTelemetry(ctx, &socPct, &mv)) {
-        BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * socPct) / 100U;
-    } else if (ctx->HaveValidSoc) {
-        BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * ctx->LastValidSoc) / 100U;
-        mv = ctx->LastValidMv;
-    } else {
-        BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * 50U) / 100U;
-    }
-
-    BatteryStatus->Voltage = mv;
-    BatteryStatus->Rate = charging ? 1000 : BATTERY_UNKNOWN_RATE;
+    BatteryStatus->Capacity = (DESIGN_CAPACITY_MWH * socPct) / 100U;
+    BatteryStatus->Voltage  = mv;
+    BatteryStatus->Rate     = BATTERY_UNKNOWN_RATE;
 
     return STATUS_SUCCESS;
 }
