@@ -1,9 +1,10 @@
 /*++
- * tissot_batt_spmi.c - Stage 3.2
+ * tissot_batt_spmi.c - Stage 3.4
  * Port 1:1 dari TissotBootApp.c & Msm8953HwLib.c (edk2-msm)
- * - Deteksi Charger & OTG penuh (PM8953 Type-C 0xBF10 + PMI8950 0x100E/0x1242/0x1310)
- * - Pembacaan SOC 4-tahap: 0x4009 raw -> SocRegs -> DecodeVmBmsSoc(0xB0) -> OCV 16-bit mV (0xB1/0x6A)
- * - Menyimpan tegangan mV asli & diagnostik lengkap ke Registry
+ * - Deteksi Charger & OTG penuh (PMI8950 0x100E/0x1242/0x1310)
+ * - Pembacaan SOC 4-tahap + cache LastValidSoc/LastValidMv (anti ikon 'X')
+ * - Event-driven BatteryClassStatusNotify() via KTIMER/KDPC/PIO_WORKITEM (500ms)
+ *   agar status Charging/Discharging langsung berubah saat kabel dicolok/dicabut
  --*/
 
 #include <ntddk.h>
@@ -32,7 +33,6 @@
 
 /* PM8953 Type-C */
 #define TYPEC_INT_RT_STS_REG   0xBF10U
-#define TYPEC_UFP_DETECT_BIT   (1U << 0)
 
 /* PMI8950/8940 SMBCHG */
 #define SMBCHG_CHGR_STS_REG    0x100EU
@@ -55,9 +55,11 @@
 #define TISSOT_BATT_TAG        1U
 #define DESIGN_CAPACITY_MWH    11400U
 #define DESIGN_VOLTAGE_MV      3800U
+#define POLL_INTERVAL_MS       500L
 
 typedef struct _TISSOT_BATT_EXT {
     PVOID ClassHandle;
+    PDEVICE_OBJECT SelfDevice;
     PDEVICE_OBJECT LowerDevice;
     PUCHAR CoreVa;
     PUCHAR ChnlsVa;
@@ -68,6 +70,15 @@ typedef struct _TISSOT_BATT_EXT {
     ULONG LastValidSoc;
     ULONG LastValidMv;
     BOOLEAN HaveValidSoc;
+    /* Event-driven notify state */
+    KTIMER PollTimer;
+    KDPC PollDpc;
+    PIO_WORKITEM PollWorkItem;
+    volatile LONG WorkQueued;
+    volatile LONG Stopping;
+    BOOLEAN LastCharging;
+    ULONG LastNotifiedSoc;
+    BOOLEAN HaveLastState;
 } TISSOT_BATT_EXT, *PTISSOT_BATT_EXT;
 
 static TISSOT_BATT_EXT g_Ctx;
@@ -204,7 +215,7 @@ TissotReadBatteryTelemetry(_Inout_ PTISSOT_BATT_EXT Ctx, _Out_ PULONG OutSocPct,
     ULONG mv = DESIGN_VOLTAGE_MV;
     ULONG i, b, o;
 
-    /* 0. Prioritas utama: PMI8950 SID 2 reg 0x4009 (selaras TissotBootApp.c: 1..100 langsung, >100 skala /255) */
+    /* 0. PMI8950 SID 2 reg 0x4009 (selaras TissotBootApp.c: 1..100 langsung, >100 skala /255) */
     if (NT_SUCCESS(SpmiReadByte(Ctx, PMI_SID, FG_SOC_MONOTONIC_REG, &raw)) && raw > 0U && raw < 0xFFU) {
         soc = (raw <= 100U) ? (ULONG)raw : (((ULONG)raw * 100U) / 255U);
     }
@@ -284,20 +295,14 @@ done:
 static BOOLEAN
 TissotIsChargingNow(_Inout_ PTISSOT_BATT_EXT Ctx)
 {
-    UCHAR chgr = 0xFF, cmdChg = 0xFF, usbRt = 0xFF, typecRt = 0xFF;
-    BOOLEAN otgBoost, chgEnabled, chargerPresent, chgActive, hasUvOv;
+    UCHAR chgr = 0xFF, cmdChg = 0xFF, usbRt = 0xFF;
+    BOOLEAN otgBoost, chargerPresent, chgActive, hasUvOv;
 
     (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CHGR_STS_REG, &chgr);
     (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
     (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_USB_INT_RT_STS, &usbRt);
-    (VOID)SpmiReadByte(Ctx, PM8953_SID, TYPEC_INT_RT_STS_REG, &typecRt);
 
     otgBoost = (cmdChg != 0xFFU) && ((cmdChg & SMBCHG_OTG_EN_BIT) != 0U);
-    chgEnabled = (cmdChg != 0xFFU) && ((cmdChg & SMBCHG_CHG_DIS_BIT) == 0U);
-
-    UNREFERENCED_PARAMETER(typecRt);
-    UNREFERENCED_PARAMETER(chgEnabled);
-
     chargerPresent = (!otgBoost && (usbRt != 0xFFU) && ((usbRt & SMBCHG_USBIN_SRC_BIT) != 0U));
     if (!chargerPresent) {
         return FALSE;
@@ -365,6 +370,56 @@ TissotSyncCharger(_Inout_ PTISSOT_BATT_EXT Ctx, _In_opt_ PUNICODE_STRING RegPath
         WriteDiagDword(RegPath, L"FgRtPacked", ((ULONG)fgSoc << 8) | fgBatt);
         WriteDiagDword(RegPath, L"LastSocPct", socPct);
         WriteDiagDword(RegPath, L"LastBattMv", mv);
+    }
+}
+
+/* --- Event-driven 500ms Polling & BatteryClassStatusNotify --- */
+
+static VOID
+TissotPollWorkRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
+    BOOLEAN charging;
+    ULONG socPct = 0xFFU, mv = DESIGN_VOLTAGE_MV;
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (ctx != NULL && InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 && ctx->ClassHandle != NULL) {
+        charging = TissotIsChargingNow(ctx);
+        (VOID)TissotReadBatteryTelemetry(ctx, &socPct, &mv);
+
+        if (!ctx->HaveLastState ||
+            charging != ctx->LastCharging ||
+            socPct != ctx->LastNotifiedSoc) {
+            ctx->HaveLastState = TRUE;
+            ctx->LastCharging = charging;
+            ctx->LastNotifiedSoc = socPct;
+            (VOID)BatteryClassStatusNotify(ctx->ClassHandle);
+        }
+    }
+
+    if (ctx != NULL) {
+        InterlockedExchange(&ctx->WorkQueued, 0);
+    }
+}
+
+static VOID
+TissotPollDpcRoutine(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2
+)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)DeferredContext;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (ctx != NULL &&
+        InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 &&
+        ctx->PollWorkItem != NULL &&
+        InterlockedCompareExchange(&ctx->WorkQueued, 1, 0) == 0) {
+        IoQueueWorkItem(ctx->PollWorkItem, TissotPollWorkRoutine, DelayedWorkQueue, ctx);
     }
 }
 
@@ -541,11 +596,43 @@ TissotDispatchPass(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 }
 
 static NTSTATUS
+TissotDispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+
+    if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE) {
+        InterlockedExchange(&ctx->Stopping, 1);
+        KeCancelTimer(&ctx->PollTimer);
+        KeFlushQueuedDpcs();
+        if (ctx->PollWorkItem != NULL) {
+            IoFreeWorkItem(ctx->PollWorkItem);
+            ctx->PollWorkItem = NULL;
+        }
+        if (ctx->ClassHandle != NULL) {
+            BatteryClassUnload(ctx->ClassHandle);
+            ctx->ClassHandle = NULL;
+        }
+        IoSkipCurrentIrpStackLocation(Irp);
+        {
+            NTSTATUS status = IoCallDriver(ctx->LowerDevice, Irp);
+            IoDetachDevice(ctx->LowerDevice);
+            IoDeleteDevice(DeviceObject);
+            return status;
+        }
+    }
+
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(ctx->LowerDevice, Irp);
+}
+
+static NTSTATUS
 TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDeviceObject)
 {
     PDEVICE_OBJECT fdo = NULL;
     PTISSOT_BATT_EXT ctx;
     BATTERY_MINIPORT_INFO bmi;
+    LARGE_INTEGER dueTime;
     NTSTATUS status;
 
     status = IoCreateDevice(DriverObject, sizeof(TISSOT_BATT_EXT), NULL, FILE_DEVICE_BATTERY, FILE_DEVICE_SECURE_OPEN, FALSE, &fdo);
@@ -553,6 +640,7 @@ TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDe
 
     ctx = (PTISSOT_BATT_EXT)fdo->DeviceExtension;
     RtlCopyMemory(ctx, &g_Ctx, sizeof(TISSOT_BATT_EXT));
+    ctx->SelfDevice = fdo;
     ctx->BatteryTag = TISSOT_BATT_TAG;
     ctx->LowerDevice = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
     if (ctx->LowerDevice == NULL) {
@@ -579,6 +667,13 @@ TissotAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDe
         IoDeleteDevice(fdo);
         return status;
     }
+
+    /* Jalankan timer polling 500ms untuk event-driven BatteryClassStatusNotify() */
+    ctx->PollWorkItem = IoAllocateWorkItem(fdo);
+    KeInitializeDpc(&ctx->PollDpc, TissotPollDpcRoutine, ctx);
+    KeInitializeTimer(&ctx->PollTimer);
+    dueTime.QuadPart = -10000LL * POLL_INTERVAL_MS;
+    KeSetTimerEx(&ctx->PollTimer, dueTime, POLL_INTERVAL_MS, &ctx->PollDpc);
 
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
@@ -612,6 +707,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         DriverObject->MajorFunction[i] = TissotDispatchPass;
     }
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = TissotDeviceControl;
+    DriverObject->MajorFunction[IRP_MJ_PNP] = TissotDispatchPnp;
     DriverObject->DriverExtension->AddDevice = TissotAddDevice;
     DriverObject->DriverUnload = BattUnload;
 
