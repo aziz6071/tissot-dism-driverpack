@@ -32,11 +32,7 @@
 #define PMI_SID                2U
 
 /* PM8953 Type-C */
-#define TYPEC_DFP_STATUS_REG   0xBF09U
-#define TYPEC_VALID_DFP_MASK   0x70U
 #define TYPEC_INT_RT_STS_REG   0xBF10U
-#define TYPEC_UFP_DETECT_BIT   (1U << 0)
-#define TYPEC_DFP_DETECT_BIT   (1U << 1)
 
 /* PMI8950/8940 SMBCHG */
 #define SMBCHG_CHGR_STS_REG    0x100EU
@@ -383,56 +379,6 @@ TissotSyncCharger(_Inout_ PTISSOT_BATT_EXT Ctx, _In_opt_ PUNICODE_STRING RegPath
 /* --- Event-driven 500ms Polling & BatteryClassStatusNotify --- */
 
 static VOID
-TissotAutoUpdateUsbRole(_Inout_ PTISSOT_BATT_EXT Ctx)
-{
-    UCHAR usbRt = 0xFF, cmdChg = 0xFF, cmdIl = 0xFF, typecRt = 0xFF, typecDfp = 0xFF;
-    BOOLEAN chargerPresent, otgCablePresent, otgOn, chgDis, usbSusp;
-
-    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_USB_INT_RT_STS, &usbRt);
-    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG, &cmdChg);
-    (VOID)SpmiReadByte(Ctx, PMI_SID, SMBCHG_CMD_IL_REG, &cmdIl);
-    (VOID)SpmiReadByte(Ctx, PM8953_SID, TYPEC_INT_RT_STS_REG, &typecRt);
-    (VOID)SpmiReadByte(Ctx, PM8953_SID, TYPEC_DFP_STATUS_REG, &typecDfp);
-
-    if (cmdChg == 0xFFU || usbRt == 0xFFU) {
-        return;
-    }
-
-    otgOn   = ((cmdChg & SMBCHG_OTG_EN_BIT) != 0U);
-    chgDis  = ((cmdChg & SMBCHG_CHG_DIS_BIT) != 0U);
-    usbSusp = (cmdIl != 0xFFU) && ((cmdIl & SMBCHG_USBIN_SUSP_BIT) != 0U);
-
-    chargerPresent = (!otgOn && ((usbRt & SMBCHG_USBIN_SRC_BIT) != 0U));
-    otgCablePresent =
-        !chargerPresent &&
-        (typecRt != 0xFFU) &&
-        (((typecRt & TYPEC_DFP_DETECT_BIT) != 0U) ||
-         ((typecDfp != 0xFFU) && ((typecDfp & TYPEC_VALID_DFP_MASK) != 0U))) &&
-        ((typecRt & TYPEC_UFP_DETECT_BIT) == 0U);
-
-    if (chargerPresent) {
-        if (otgOn || chgDis) {
-            (VOID)SpmiWriteByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG,
-                                (UCHAR)(cmdChg & ~(SMBCHG_OTG_EN_BIT | SMBCHG_CHG_DIS_BIT)));
-        }
-        if (usbSusp) {
-            (VOID)SpmiWriteByte(Ctx, PMI_SID, SMBCHG_CMD_IL_REG,
-                                (UCHAR)(cmdIl & ~SMBCHG_USBIN_SUSP_BIT));
-        }
-    } else if (otgCablePresent) {
-        if (!otgOn) {
-            (VOID)SpmiWriteByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG,
-                                (UCHAR)((cmdChg & ~SMBCHG_CHG_DIS_BIT) | SMBCHG_OTG_EN_BIT));
-        }
-    } else {
-        if (otgOn) {
-            (VOID)SpmiWriteByte(Ctx, PMI_SID, SMBCHG_CMD_CHG_REG,
-                                (UCHAR)(cmdChg & ~SMBCHG_OTG_EN_BIT));
-        }
-    }
-}
-
-static VOID
 TissotPollWorkRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
 {
     PTISSOT_BATT_EXT ctx = (PTISSOT_BATT_EXT)Context;
@@ -441,7 +387,6 @@ TissotPollWorkRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
     UNREFERENCED_PARAMETER(DeviceObject);
 
     if (ctx != NULL && InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 && ctx->ClassHandle != NULL) {
-        TissotAutoUpdateUsbRole(ctx);
         charging = TissotIsChargingNow(ctx);
         (VOID)TissotReadBatteryTelemetry(ctx, &socPct, &mv);
 
