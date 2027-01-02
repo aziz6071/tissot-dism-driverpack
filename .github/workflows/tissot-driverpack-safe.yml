@@ -1,0 +1,118 @@
+name: Tissot ARM64 Driver Pack (Safe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_modem:
+        description: "Include 05-modem-sim (biarkan false)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sign:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup PFX from Secrets
+        id: cert
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.TISSOT_TEST_PFX_B64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($PFX_B64)) {
+            Write-Warning "TISSOT_TEST_PFX_B64 kosong, lanjut tanpa signing."
+            "has_pfx=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          New-Item -ItemType Directory -Force -Path "build_certs" | Out-Null
+          $clean = $PFX_B64 -replace '\s+', ''
+          [IO.File]::WriteAllBytes("build_certs\sign.pfx", [Convert]::FromBase64String($clean))
+          "has_pfx=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Locate Windows Kits Tools
+        id: kits
+        shell: pwsh
+        run: |
+          $root = "C:\Program Files (x86)\Windows Kits\10\bin"
+          if (-not (Test-Path $root)) {
+            Write-Warning "Windows Kits 10 bin tidak ditemukan di runner."
+            "inf2cat=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "signtool=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $inf2cat = Get-ChildItem $root -Recurse -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          $signtool = Get-ChildItem $root -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            $signtool = Get-ChildItem $root -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          Write-Host "Inf2Cat : $($inf2cat.FullName)"
+          Write-Host "SignTool: $($signtool.FullName)"
+          "inf2cat=$($inf2cat.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "signtool=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Generate CAT & Sign Drivers (04, 06-09)
+        shell: pwsh
+        env:
+          INCLUDE_MODEM: ${{ inputs.include_modem }}
+          PFX_PASS: ${{ secrets.TISSOT_TEST_PFX_PASSWORD }}
+          HAS_PFX: ${{ steps.cert.outputs.has_pfx }}
+          INF2CAT: ${{ steps.kits.outputs.inf2cat }}
+          SIGNTOOL: ${{ steps.kits.outputs.signtool }}
+        run: |
+          $folders = @(
+            "04-bluetooth-riva",
+            "06-sdcard-sdhc2",
+            "07-audio-speaker-mic",
+            "08-gpu-adreno506",
+            "09-camera-cci"
+          )
+          if ($INCLUDE_MODEM -eq "true") { $folders += "05-modem-sim" }
+
+          foreach ($f in $folders) {
+            $dir = Join-Path $PWD "drivers\$f"
+            if (-not (Test-Path $dir)) {
+              Write-Warning "Folder tidak ada: $f"
+              continue
+            }
+            Write-Host "=== Memproses $f ==="
+
+            if (-not [string]::IsNullOrWhiteSpace($INF2CAT) -and (Test-Path $INF2CAT)) {
+              & $INF2CAT /driver:"$dir" /os:10_RS5_ARM64 /verbose
+            } else {
+              Write-Warning "Lewati Inf2Cat untuk $f (tool tidak tersedia)."
+            }
+
+            if ($HAS_PFX -eq "true" -and -not [string]::IsNullOrWhiteSpace($SIGNTOOL) -and (Test-Path $SIGNTOOL)) {
+              Get-ChildItem $dir -Include "*.sys","*.cat" -File | ForEach-Object {
+                Write-Host "Signing $($_.Name)"
+                & $SIGNTOOL sign /f "build_certs\sign.pfx" /p "$PFX_PASS" /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 $_.FullName
+              }
+            }
+          }
+
+      - name: Cleanup PFX
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue "build_certs\sign.pfx"
+
+      - name: Upload Driver Pack Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tissot-arm64-driverpack-safe
+          if-no-files-found: warn
+          path: |
+            drivers/04-*/**
+            drivers/06-*/**
+            drivers/07-*/**
+            drivers/08-*/**
+            drivers/09-*/**
+            certs/tissot_test.cer
