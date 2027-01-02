@@ -44,3 +44,10 @@ ManufacturerName       = "ProjectTissot"
 DiskName               = "Tissot WCN3680B Wi-Fi Probe Disk"
 DeviceDesc             = "Qualcomm WCN3680B (Pronto) WLAN Stage 1"
 ServiceDesc            = "Tissot WCN3680B Wi-Fi Probe Service"
+
+;--- TissotWifi_Device WDF Runtime Section ---
+[TissotWifi_Device.NTARM64.Wdf]
+KmdfService = tissotwifi, TissotWifi_wdfsect
+
+[TissotWifi_wdfsect]
+KmdfLibraryVersion = 1.15
