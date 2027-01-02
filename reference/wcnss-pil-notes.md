@@ -11,3 +11,5 @@
 
 - DTSI vs ASL audit: MMIO (0x0A000000/0x280000, 0x0A21B000/0x3000) and GSIVs (145->177, 146->178, 149->181) match.
 - Note memory/IRQ drift: DTSI extract lists reserved region 0x8e700000..0x8ee00000 (size 0x700000) vs MDT PT_LOAD 0x8e600000..0x8ec56128; ASL WCN0 uses single Level/ActiveHigh descriptor for all three IRQs.
+
+- Runtime probe (tissotwifi): DriverEntryOk=1, Stage=1, WcnssMapped=1, WcnssBaseLow=0x0a000000, ProntoReg00=0x00000000 (MMIO mapped cleanly; Pronto block unpowered/ungated at probe time).
