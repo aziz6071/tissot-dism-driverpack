@@ -86,7 +86,7 @@ jobs:
             $libs += "$kmLib\libcntpr.lib"
           }
 
-          & $link /nologo /DRIVER /MACHINE:ARM64 /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /OPT:REF `
+          & $link /nologo /DRIVER /MACHINE:ARM64 /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /OPT:REF `
             "/OUT:$out\tissot_wifi_wcn36xx.sys" "$out\tissot_wifi_wcn36xx.obj" @libs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
