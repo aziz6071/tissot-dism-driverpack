@@ -1,16 +1,5 @@
-/*
- * tissot_wifi_wcn36xx.c - Stage 1 KMDF Probe Driver for Xiaomi Mi A1 (MSM8953 / WCN3680B)
- *
- * Binds to ACPI\QCOM0220, maps WCNSS-WLAN (0x0A000000) & Pronto (0x0A21B000) MMIO
- * from _CRS, reads basic status registers, and logs them to the service Registry key.
- */
-
 #include <ntddk.h>
 #include <wdf.h>
-
-#define TISSOT_WIFI_TAG      'iFiW'
-#define WCNSS_WLAN_SIZE      0x00280000U
-#define PRONTO_BASE_SIZE     0x00003000U
 
 typedef struct _TISSOT_WIFI_CTX {
     PHYSICAL_ADDRESS  WcnssPa;
@@ -36,16 +25,9 @@ TissotWifiLogDword(_In_ WDFDEVICE Device, _In_ PCWSTR ValueName, _In_ ULONG Valu
 {
     WDFKEY hKey = NULL;
     UNICODE_STRING name;
-    NTSTATUS st;
 
-    st = WdfDeviceOpenRegistryKey(
-        Device,
-        PLUGPLAY_REGKEY_DRIVER,
-        KEY_SET_VALUE,
-        WDF_NO_OBJECT_ATTRIBUTES,
-        &hKey
-    );
-    if (!NT_SUCCESS(st)) {
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Device, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &hKey))) {
         return;
     }
 
@@ -63,8 +45,7 @@ TissotWifiEvtPrepareHardware(
 {
     PTISSOT_WIFI_CTX ctx = TissotWifiGetCtx(Device);
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    ULONG i;
-    ULONG memIdx = 0;
+    ULONG i, memIdx = 0;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
@@ -81,15 +62,11 @@ TissotWifiEvtPrepareHardware(
             if (memIdx == 0) {
                 ctx->WcnssPa  = desc->u.Memory.Start;
                 ctx->WcnssLen = desc->u.Memory.Length;
-                ctx->WcnssVa  = (PUCHAR)MmMapIoSpaceEx(
-                    ctx->WcnssPa, ctx->WcnssLen, PAGE_READWRITE | PAGE_NOCACHE
-                );
+                ctx->WcnssVa  = (PUCHAR)MmMapIoSpace(ctx->WcnssPa, ctx->WcnssLen, MmNonCached);
             } else if (memIdx == 1) {
                 ctx->ProntoPa  = desc->u.Memory.Start;
                 ctx->ProntoLen = desc->u.Memory.Length;
-                ctx->ProntoVa  = (PUCHAR)MmMapIoSpaceEx(
-                    ctx->ProntoPa, ctx->ProntoLen, PAGE_READWRITE | PAGE_NOCACHE
-                );
+                ctx->ProntoVa  = (PUCHAR)MmMapIoSpace(ctx->ProntoPa, ctx->ProntoLen, MmNonCached);
             }
             memIdx++;
         } else if (desc->Type == CmResourceTypeInterrupt) {
@@ -106,8 +83,7 @@ TissotWifiEvtPrepareHardware(
     TissotWifiLogDword(Device, L"ProntoBaseLow", ctx->ProntoPa.LowPart);
 
     if (ctx->ProntoVa != NULL && ctx->ProntoLen >= 0x10U) {
-        ULONG val0 = READ_REGISTER_ULONG((PULONG)(ctx->ProntoVa + 0x00U));
-        TissotWifiLogDword(Device, L"ProntoReg00", val0);
+        TissotWifiLogDword(Device, L"ProntoReg00", READ_REGISTER_ULONG((PULONG)(ctx->ProntoVa + 0x00U)));
     }
 
     return STATUS_SUCCESS;
@@ -143,7 +119,6 @@ TissotWifiEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device;
-    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Driver);
 
@@ -153,12 +128,7 @@ TissotWifiEvtDeviceAdd(
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, TISSOT_WIFI_CTX);
-    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    return STATUS_SUCCESS;
+    return WdfDeviceCreate(&DeviceInit, &attrs, &device);
 }
 
 NTSTATUS
