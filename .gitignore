@@ -1,0 +1,9 @@
+
+# Local build artifacts & backups
+out/
+workspace/
+dump/
+backup/
+.backup_tc_menu_*/
+*.log
+*.bak_*
