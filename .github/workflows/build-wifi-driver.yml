@@ -32,8 +32,9 @@ jobs:
           $sdk = Get-ChildItem $incRoot -Directory |
                  Where-Object { Test-Path (Join-Path $_.FullName "shared\specstrings.h") } |
                  Sort-Object Name -Descending | Select-Object -First 1
-          $kmdf = Get-ChildItem "$incRoot\wdf\kmdf" -Directory -ErrorAction SilentlyContinue |
-                  Sort-Object Name -Descending | Select-Object -First 1
+          $kmdf = Get-ChildItem "$wdkBase\Lib\wdf\kmdf\arm64" -Directory -ErrorAction SilentlyContinue |
+                  Where-Object { Test-Path (Join-Path $_.FullName "WdfLdr.lib") } |
+                  Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 
           echo "WDK_VER=$($wdk.Name)" >> $env:GITHUB_ENV
           echo "SDK_VER=$($sdk.Name)" >> $env:GITHUB_ENV
