@@ -5,3 +5,6 @@
 - Target region: `0x8E600000` - `0x8EDFFFFF`.
 - SMC IDs tested: PAS_INIT_IMAGE (0x02000201), PAS_MEM_SETUP (0x02000202), PAS_AUTH_AND_RESET (0x02000205).
 - Local trees in `src/edk2-msm`: `Platform/Xiaomi/msm8953/`, `Silicon/Qualcomm/msm8953/`, `Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c`.
+
+- Verified dump strings: `wcnss.b00` reports `Release 5.01.0 (Build 2003)`; `wcnss.b06` contains WLANBAL/SMDL/DALSYS/CxM symbols.
+- Confirmed segment `[01]` (`wcnss.b01`) is `PT_NULL` (`type=0x0`, `paddr=0x8ec57000`), while `PT_LOAD` spans `0x8e600000`..`0x8ec56128`.
