@@ -15,3 +15,5 @@
 - Runtime probe (tissotwifi): DriverEntryOk=1, Stage=1, WcnssMapped=1, WcnssBaseLow=0x0a000000, ProntoReg00=0x00000000 (MMIO mapped cleanly; Pronto block unpowered/ungated at probe time).
 
 - Runtime probe Stage 3 (tissotwifi, branch wip/tissot-wifi-probe-stage2 @ c3be8a3): Stage=3, WcnssBaseLow=167772160 (0x0A000000), ProntoBaseLow=169979904 (0x0A21B000), ProntoMapped=1, ProntoReadFault=0 (MMIO split-mapping and SEH guard verified; probe phase closed).
+
+- Memory-map blocker (Tissot.inc): adsp_fw spans 0x8d600000..0x8e7fffff (size 0x01200000), directly overlapping wcnss.mdt PT_LOAD base 0x8e600000..0x8ec56128 while wcnss_fw is carved at 0x8e800000..0x8eefffff (size 0x00700000). Direct PIL/PAS_ID=6 bring-up from Windows ARM64 is blocked without resolving TZ/carveout ownership.
