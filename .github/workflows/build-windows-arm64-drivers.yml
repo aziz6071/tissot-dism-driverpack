@@ -1,0 +1,122 @@
+name: Build Tissot Windows ARM64 Driver Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "stub (compile minimal ARM64 stub .sys + .cat) or pack-only (sign existing)"
+        required: true
+        default: "stub"
+      include_modem:
+        description: "Include 05-modem-sim (keep false for stability)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build-drivers:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC & WDK (Visual Studio Build Tools)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Locate Windows Kits ARM64/x64 tools
+        id: wdk
+        shell: pwsh
+        run: |
+          $kitsBin = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $ver = Get-ChildItem $kitsBin -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          "bin_x64=$($ver.FullName)\x64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "bin_arm64=$($ver.FullName)\arm64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "inc_km=$($ver.FullName.Replace('\bin\','\Include\'))\km" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "inc_shared=$($ver.FullName.Replace('\bin\','\Include\'))\shared" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Materialize signing PFX from secrets
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.TISSOT_TEST_PFX_B64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($PFX_B64)) { throw "Missing TISSOT_TEST_PFX_B64" }
+          New-Item -ItemType Directory -Force -Path "build_certs" | Out-Null
+          [IO.File]::WriteAllBytes("build_certs\sign.pfx", [Convert]::FromBase64String($PFX_B64))
+
+      - name: Build & Sign target driver folders
+        shell: pwsh
+        env:
+          MODE: ${{ inputs.mode }}
+          INCLUDE_MODEM: ${{ inputs.include_modem }}
+          PFX_PASS: ${{ secrets.TISSOT_TEST_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $inf2cat  = "${{ steps.wdk.outputs.bin_x64 }}\Inf2Cat.exe"
+          $signtool = "${{ steps.wdk.outputs.bin_arm64 }}\signtool.exe"
+          if (-not (Test-Path $signtool)) { $signtool = "${{ steps.wdk.outputs.bin_x64 }}\signtool.exe" }
+
+          $folders = @(
+            "04-bluetooth-riva",
+            "06-sdcard-sdhc2",
+            "07-audio-speaker-mic",
+            "08-gpu-adreno506",
+            "09-camera-cci"
+          )
+          if ($INCLUDE_MODEM -eq "true") { $folders += "05-modem-sim" }
+
+          $stubSrc = @'
+          #include <ntddk.h>
+          VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject) { UNREFERENCED_PARAMETER(DriverObject); }
+          NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath) {
+              UNREFERENCED_PARAMETER(RegistryPath);
+              DriverObject->DriverUnload = DriverUnload;
+              return STATUS_SUCCESS;
+          }
+          '@
+
+          $vsDevCmd = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat"
+          $hasCl = Test-Path $vsDevCmd
+
+          foreach ($f in $folders) {
+            $dir = Join-Path $PWD "drivers\$f"
+            if (-not (Test-Path $dir)) { continue }
+            $inf = Get-ChildItem $dir -Filter "*.inf" | Select-Object -First 1
+            if (-not $inf) { continue }
+
+            $base = [IO.Path]::GetFileNameWithoutExtension($inf.Name)
+            $sys  = Join-Path $dir "$base.sys"
+
+            if ($MODE -eq "stub" -and $hasCl) {
+              $cFile = Join-Path $env:TEMP "$base.c"
+              Set-Content -Path $cFile -Value $stubSrc -Encoding ASCII
+              $cmd = "`"$vsDevCmd`" -no_logo -arch=arm64 && cl /nologo /kernel /Zl /GS- /W3 /I `"${{ steps.wdk.outputs.inc_km }}`" /I `"${{ steps.wdk.outputs.inc_shared }}`" `"$cFile`" /link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /OUT:`"$sys`""
+              cmd.exe /c $cmd
+            }
+
+            if (Test-Path $inf2cat) {
+              & $inf2cat /driver:"$dir" /os:10_RS5_ARM64 /verbose
+            }
+
+            Get-ChildItem $dir -Include "*.sys","*.cat" | ForEach-Object {
+              & $signtool sign /f "build_certs\sign.pfx" /p "$PFX_PASS" /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 $_.FullName
+            }
+          }
+
+      - name: Cleanup PFX
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue "build_certs\sign.pfx"
+
+      - name: Upload staged driver pack
+        uses: actions/upload-artifact@v4
+        with:
+          name: tissot-win10-arm64-drivers
+          path: |
+            drivers/04-*/**
+            drivers/06-*/**
+            drivers/07-*/**
+            drivers/08-*/**
+            drivers/09-*/**
+            certs/tissot_test.cer
