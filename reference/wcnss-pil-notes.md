@@ -13,3 +13,5 @@
 - Note memory/IRQ drift: DTSI extract lists reserved region 0x8e700000..0x8ee00000 (size 0x700000) vs MDT PT_LOAD 0x8e600000..0x8ec56128; ASL WCN0 uses single Level/ActiveHigh descriptor for all three IRQs.
 
 - Runtime probe (tissotwifi): DriverEntryOk=1, Stage=1, WcnssMapped=1, WcnssBaseLow=0x0a000000, ProntoReg00=0x00000000 (MMIO mapped cleanly; Pronto block unpowered/ungated at probe time).
+
+- Runtime probe Stage 3 (tissotwifi, branch wip/tissot-wifi-probe-stage2 @ c3be8a3): Stage=3, WcnssBaseLow=167772160 (0x0A000000), ProntoBaseLow=169979904 (0x0A21B000), ProntoMapped=1, ProntoReadFault=0 (MMIO split-mapping and SEH guard verified; probe phase closed).
