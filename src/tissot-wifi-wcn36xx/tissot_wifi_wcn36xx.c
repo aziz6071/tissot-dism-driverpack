@@ -1,134 +1,26 @@
 #include <ntddk.h>
-#include <wdf.h>
-
-typedef struct _TISSOT_WIFI_CTX {
-    PHYSICAL_ADDRESS  WcnssPa;
-    SIZE_T            WcnssLen;
-    PUCHAR            WcnssVa;
-
-    PHYSICAL_ADDRESS  ProntoPa;
-    SIZE_T            ProntoLen;
-    PUCHAR            ProntoVa;
-
-    ULONG             IrqCount;
-} TISSOT_WIFI_CTX, *PTISSOT_WIFI_CTX;
-
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TISSOT_WIFI_CTX, TissotWifiGetCtx)
-
-DRIVER_INITIALIZE DriverEntry;
-EVT_WDF_DRIVER_DEVICE_ADD TissotWifiEvtDeviceAdd;
-EVT_WDF_DEVICE_PREPARE_HARDWARE TissotWifiEvtPrepareHardware;
-EVT_WDF_DEVICE_RELEASE_HARDWARE TissotWifiEvtReleaseHardware;
 
 static VOID
-TissotWifiLogDword(_In_ WDFDEVICE Device, _In_ PCWSTR ValueName, _In_ ULONG Value)
+TissotWifiLogDword(_In_ PUNICODE_STRING RegPath, _In_ PCWSTR ValueName, _In_ ULONG Value)
 {
-    WDFKEY hKey = NULL;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
     UNICODE_STRING name;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
-            Device, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &hKey))) {
+    InitializeObjectAttributes(&oa, RegPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_SET_VALUE, &oa))) {
         return;
     }
 
     RtlInitUnicodeString(&name, ValueName);
-    (VOID)WdfRegistryAssignULong(hKey, &name, Value);
-    WdfRegistryClose(hKey);
+    ZwSetValueKey(hKey, &name, 0, REG_DWORD, &Value, sizeof(ULONG));
+    ZwClose(hKey);
 }
 
-static NTSTATUS
-TissotWifiEvtPrepareHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesRaw,
-    _In_ WDFCMRESLIST ResourcesTranslated
-)
+static VOID
+TissotWifiUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
-    PTISSOT_WIFI_CTX ctx = TissotWifiGetCtx(Device);
-    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    ULONG i, memIdx = 0;
-
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
-    ctx->WcnssVa  = NULL;
-    ctx->ProntoVa = NULL;
-    ctx->IrqCount = 0;
-
-    for (i = 0; i < count; i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc == NULL) continue;
-
-        if (desc->Type == CmResourceTypeMemory) {
-            if (memIdx == 0) {
-                ctx->WcnssPa  = desc->u.Memory.Start;
-                ctx->WcnssLen = desc->u.Memory.Length;
-                ctx->WcnssVa  = (PUCHAR)MmMapIoSpace(ctx->WcnssPa, ctx->WcnssLen, MmNonCached);
-            } else if (memIdx == 1) {
-                ctx->ProntoPa  = desc->u.Memory.Start;
-                ctx->ProntoLen = desc->u.Memory.Length;
-                ctx->ProntoVa  = (PUCHAR)MmMapIoSpace(ctx->ProntoPa, ctx->ProntoLen, MmNonCached);
-            }
-            memIdx++;
-        } else if (desc->Type == CmResourceTypeInterrupt) {
-            ctx->IrqCount++;
-        }
-    }
-
-    TissotWifiLogDword(Device, L"Stage", 1U);
-    TissotWifiLogDword(Device, L"MemResources", memIdx);
-    TissotWifiLogDword(Device, L"IrqCount", ctx->IrqCount);
-    TissotWifiLogDword(Device, L"WcnssMapped", (ctx->WcnssVa != NULL) ? 1U : 0U);
-    TissotWifiLogDword(Device, L"ProntoMapped", (ctx->ProntoVa != NULL) ? 1U : 0U);
-    TissotWifiLogDword(Device, L"WcnssBaseLow", ctx->WcnssPa.LowPart);
-    TissotWifiLogDword(Device, L"ProntoBaseLow", ctx->ProntoPa.LowPart);
-
-    if (ctx->ProntoVa != NULL && ctx->ProntoLen >= 0x10U) {
-        TissotWifiLogDword(Device, L"ProntoReg00", READ_REGISTER_ULONG((PULONG)(ctx->ProntoVa + 0x00U)));
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-TissotWifiEvtReleaseHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated
-)
-{
-    PTISSOT_WIFI_CTX ctx = TissotWifiGetCtx(Device);
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-
-    if (ctx->WcnssVa != NULL) {
-        MmUnmapIoSpace(ctx->WcnssVa, ctx->WcnssLen);
-        ctx->WcnssVa = NULL;
-    }
-    if (ctx->ProntoVa != NULL) {
-        MmUnmapIoSpace(ctx->ProntoVa, ctx->ProntoLen);
-        ctx->ProntoVa = NULL;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-TissotWifiEvtDeviceAdd(
-    _In_ WDFDRIVER Driver,
-    _Inout_ PWDFDEVICE_INIT DeviceInit
-)
-{
-    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
-    WDF_OBJECT_ATTRIBUTES attrs;
-    WDFDEVICE device;
-
-    UNREFERENCED_PARAMETER(Driver);
-
-    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
-    pnp.EvtDevicePrepareHardware = TissotWifiEvtPrepareHardware;
-    pnp.EvtDeviceReleaseHardware = TissotWifiEvtReleaseHardware;
-    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, TISSOT_WIFI_CTX);
-    return WdfDeviceCreate(&DeviceInit, &attrs, &device);
+    UNREFERENCED_PARAMETER(DriverObject);
 }
 
 NTSTATUS
@@ -137,7 +29,24 @@ DriverEntry(
     _In_ PUNICODE_STRING RegistryPath
 )
 {
-    WDF_DRIVER_CONFIG cfg;
-    WDF_DRIVER_CONFIG_INIT(&cfg, TissotWifiEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    PHYSICAL_ADDRESS wcnssPa;
+    PUCHAR wcnssVa = NULL;
+    SIZE_T wcnssLen = 0x280000;
+
+    DriverObject->DriverUnload = TissotWifiUnload;
+
+    TissotWifiLogDword(RegistryPath, L"Stage", 1U);
+    TissotWifiLogDword(RegistryPath, L"DriverEntryOk", 1U);
+
+    wcnssPa.QuadPart = 0x0A000000ULL;
+    wcnssVa = (PUCHAR)MmMapIoSpace(wcnssPa, wcnssLen, MmNonCached);
+    TissotWifiLogDword(RegistryPath, L"WcnssMapped", (wcnssVa != NULL) ? 1U : 0U);
+    TissotWifiLogDword(RegistryPath, L"WcnssBaseLow", wcnssPa.LowPart);
+
+    if (wcnssVa != NULL) {
+        TissotWifiLogDword(RegistryPath, L"ProntoReg00", READ_REGISTER_ULONG((PULONG)(wcnssVa + 0x21B000U)));
+        MmUnmapIoSpace(wcnssVa, wcnssLen);
+    }
+
+    return STATUS_SUCCESS;
 }
