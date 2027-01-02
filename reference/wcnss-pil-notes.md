@@ -8,3 +8,6 @@
 
 - Verified dump strings: `wcnss.b00` reports `Release 5.01.0 (Build 2003)`; `wcnss.b06` contains WLANBAL/SMDL/DALSYS/CxM symbols.
 - Confirmed segment `[01]` (`wcnss.b01`) is `PT_NULL` (`type=0x0`, `paddr=0x8ec57000`), while `PT_LOAD` spans `0x8e600000`..`0x8ec56128`.
+
+- DTSI vs ASL audit: MMIO (0x0A000000/0x280000, 0x0A21B000/0x3000) and GSIVs (145->177, 146->178, 149->181) match.
+- Note memory/IRQ drift: DTSI extract lists reserved region 0x8e700000..0x8ee00000 (size 0x700000) vs MDT PT_LOAD 0x8e600000..0x8ec56128; ASL WCN0 uses single Level/ActiveHigh descriptor for all three IRQs.
