@@ -1,0 +1,110 @@
+name: Build Tissot Wi-Fi WCN3680B Driver (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/tissot-wifi-wcn36xx/**'
+      - '.github/workflows/build-wifi-driver.yml'
+
+jobs:
+  build-wifi-arm64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect WDK, SDK, and KMDF versions
+        shell: pwsh
+        run: |
+          $wdkBase = "C:\Program Files (x86)\Windows Kits\10"
+          $incRoot = "$wdkBase\Include"
+          $wdk = Get-ChildItem $incRoot -Directory -ErrorAction SilentlyContinue |
+                 Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
+                 Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $wdk) {
+            choco install windowsdriverkit11 -y --no-progress
+            $wdk = Get-ChildItem $incRoot -Directory |
+                   Where-Object { Test-Path (Join-Path $_.FullName "km\wdm.h") } |
+                   Sort-Object Name -Descending | Select-Object -First 1
+          }
+          $sdk = Get-ChildItem $incRoot -Directory |
+                 Where-Object { Test-Path (Join-Path $_.FullName "shared\specstrings.h") } |
+                 Sort-Object Name -Descending | Select-Object -First 1
+          $kmdf = Get-ChildItem "$incRoot\wdf\kmdf" -Directory -ErrorAction SilentlyContinue |
+                  Sort-Object Name -Descending | Select-Object -First 1
+
+          echo "WDK_VER=$($wdk.Name)" >> $env:GITHUB_ENV
+          echo "SDK_VER=$($sdk.Name)" >> $env:GITHUB_ENV
+          echo "KMDF_VER=$($kmdf.Name)" >> $env:GITHUB_ENV
+
+      - name: Compile tissot_wifi_wcn36xx.sys & generate .cat (ARM64)
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $src  = "$root\src\tissot-wifi-wcn36xx"
+          $out  = "$root\src\tissot-wifi-wcn36xx\out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $wdkBase = "C:\Program Files (x86)\Windows Kits\10"
+          $wdkVer  = $env:WDK_VER
+          $sdkVer  = $env:SDK_VER
+          $kmdfVer = $env:KMDF_VER
+
+          $kmInc   = "$wdkBase\Include\$wdkVer\km"
+          $kmCrt   = "$wdkBase\Include\$wdkVer\km\crt"
+          $kmdfInc = "$wdkBase\Include\wdf\kmdf\$kmdfVer"
+          $sdkShr  = "$wdkBase\Include\$sdkVer\shared"
+          $wdkShr  = "$wdkBase\Include\$wdkVer\shared"
+          $kmLib   = "$wdkBase\Lib\$wdkVer\km\arm64"
+          $kmdfLib = "$wdkBase\Lib\wdf\kmdf\arm64\$kmdfVer"
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath  = & $vswhere -latest -property installationPath
+          $msvcVer = (Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+          $cl      = "$vsPath\VC\Tools\MSVC\$msvcVer\bin\Hostx64\arm64\cl.exe"
+          $link    = "$vsPath\VC\Tools\MSVC\$msvcVer\bin\Hostx64\arm64\link.exe"
+
+          $cflags = @(
+            "/c", "/O2", "/kernel", "/W3", "/Oi",
+            "/D_ARM64_", "/D_WIN64", "/DNT=1",
+            "/I$kmInc", "/I$kmCrt", "/I$kmdfInc", "/I$wdkShr", "/I$sdkShr", "/I$src"
+          )
+
+          & $cl @cflags "$src\tissot_wifi_wcn36xx.c" "/Fo$out\tissot_wifi_wcn36xx.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $libs = @(
+            "$kmLib\ntoskrnl.lib",
+            "$kmLib\hal.lib",
+            "$kmLib\wdm.lib",
+            "$kmLib\bufferoverflowfastfailk.lib",
+            "$kmdfLib\WdfLdr.lib",
+            "$kmdfLib\WdfDriverEntry.lib"
+          )
+          if (Test-Path "$kmLib\libcntpr.lib") {
+            $libs += "$kmLib\libcntpr.lib"
+          }
+
+          & $link /nologo /DRIVER /MACHINE:ARM64 /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /OPT:REF `
+            "/OUT:$out\tissot_wifi_wcn36xx.sys" "$out\tissot_wifi_wcn36xx.obj" @libs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item "$src\tissot_wifi_wcn36xx.inf" "$out\tissot_wifi_wcn36xx.inf"
+          $inf2cat = Get-ChildItem "$wdkBase\bin" -Recurse -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue |
+                     Select-Object -First 1 -ExpandProperty FullName
+          if ($inf2cat) {
+            & $inf2cat /driver:$out /os:10_VB_ARM64
+          } else {
+            Write-Warning "Inf2Cat.exe tidak ditemukan"
+          }
+
+          Remove-Item "$out\*.obj" -ErrorAction SilentlyContinue
+          Get-ChildItem $out
+
+      - name: Upload tissot_wifi_wcn36xx package
+        uses: actions/upload-artifact@v4
+        with:
+          name: tissot_wifi_wcn36xx-arm64
+          path: src/tissot-wifi-wcn36xx/out/
