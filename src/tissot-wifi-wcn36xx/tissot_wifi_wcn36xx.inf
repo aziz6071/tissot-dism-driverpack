@@ -4,7 +4,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = tissot_wifi_wcn36xx.cat
-DriverVer   = 01/02/2027,1.0.0.1
+DriverVer   = 01/02/2027,1.0.0.2
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -50,4 +50,4 @@ ServiceDesc            = "Tissot WCN3680B Wi-Fi Probe Service"
 KmdfService = tissotwifi, TissotWifi_wdfsect
 
 [TissotWifi_wdfsect]
-KmdfLibraryVersion = 1.15
+KmdfLibraryVersion = $KMDFVERSION$

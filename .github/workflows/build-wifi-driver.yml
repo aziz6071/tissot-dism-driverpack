@@ -92,7 +92,10 @@ jobs:
             "/OUT:$out\tissot_wifi_wcn36xx.sys" "$out\tissot_wifi_wcn36xx.obj" @libs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          Copy-Item "$src\tissot_wifi_wcn36xx.inf" "$out\tissot_wifi_wcn36xx.inf"
+          $infContent = Get-Content "$src\tissot_wifi_wcn36xx.inf" -Raw
+          $infContent = $infContent -replace '\$KMDFVERSION\$', $kmdfVer
+          Set-Content -Path "$out\tissot_wifi_wcn36xx.inf" -Value $infContent -NoNewline
+          Write-Host "Using KMDF_VER=$kmdfVer in INF"
           $inf2cat = Get-ChildItem "$wdkBase\bin" -Recurse -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue |
                      Select-Object -First 1 -ExpandProperty FullName
           if ($inf2cat) {
