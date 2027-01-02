@@ -1,0 +1,46 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = tissot_wifi_wcn36xx.cat
+DriverVer   = 01/02/2027,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+tissot_wifi_wcn36xx.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = TissotWifi_Device, ACPI\QCOM0220
+
+[TissotWifi_Device.NTARM64]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+tissot_wifi_wcn36xx.sys
+
+[TissotWifi_Device.NTARM64.Services]
+AddService = tissotwifi,%SPSVCINST_ASSOCSERVICE%, TissotWifi_Service_Inst
+
+[TissotWifi_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\tissot_wifi_wcn36xx.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "ProjectTissot"
+DiskName               = "Tissot WCN3680B Wi-Fi Probe Disk"
+DeviceDesc             = "Qualcomm WCN3680B (Pronto) WLAN Stage 1"
+ServiceDesc            = "Tissot WCN3680B Wi-Fi Probe Service"
