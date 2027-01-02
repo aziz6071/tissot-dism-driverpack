@@ -1,0 +1,34 @@
+; Xiaomi Mi A1 (tissot) - MSM8953 Windows 10 ARM64 Driver Pack Skeleton
+; Module : Qualcomm MSM8953 SDCC2 (microSD 0x07864900) Binding Ref
+; Status : EXPERIMENTAL - DSDT.aml memuat SDC2; fallback USB OTG jika tetap Disk 0.
+; CertRef: certs/tissot_test.cer (test-signing only; no shipped ARM64 binaries)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SDHost
+ClassGuid   = {4d36e97e-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 01/02/2027,1.0.0.0
+CatalogFile = tissot_stub.cat
+
+[Manufacturer]
+%MfgName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = Tissot_Stub_Inst, ACPI\QCOM24BF
+
+[Tissot_Stub_Inst.NTARM64]
+CopyFiles = DummyCopy
+
+[DestinationDirs]
+DummyCopy = 12
+
+[DummyCopy]
+
+[Tissot_Stub_Inst.NTARM64.Services]
+AddService = sdbus, 0x00000002
+
+[Strings]
+ProviderName = "Tissot UEFI Project (WIP)"
+MfgName      = "Qualcomm / Xiaomi MSM8953"
+DeviceDesc   = "Qualcomm MSM8953 SDCC2 (microSD 0x07864900) Binding Ref"

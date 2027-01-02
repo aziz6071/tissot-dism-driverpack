@@ -1,0 +1,135 @@
+name: Build Test-Signed Driver Stubs (04-09)
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_modem_stub:
+        description: "Include 05-modem-sim frozen placeholder (default: false)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sign:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate WDK tools (Inf2Cat / signtool)
+        id: wdk
+        shell: pwsh
+        run: |
+          $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $latest = Get-ChildItem $kitsRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $binArm64 = Join-Path $latest.FullName "arm64"
+          $binX64   = Join-Path $latest.FullName "x64"
+          if (-not (Test-Path (Join-Path $binX64 "Inf2Cat.exe"))) {
+            throw "Inf2Cat.exe not found under $kitsRoot"
+          }
+          "bin_arm64=$binArm64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "bin_x64=$binX64"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Materialize test PFX from Secrets
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.TISSOT_TEST_PFX_B64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($PFX_B64)) {
+            throw "Missing secret TISSOT_TEST_PFX_B64"
+          }
+          New-Item -ItemType Directory -Force -Path "certs" | Out-Null
+          [IO.File]::WriteAllBytes("certs\ci_signing.pfx", [Convert]::FromBase64String($PFX_B64))
+
+      - name: Generate minimal ARM64 stub .sys, .cat, and sign (04-09)
+        shell: pwsh
+        env:
+          PFX_PASS: ${{ secrets.TISSOT_TEST_PFX_PASSWORD }}
+          INCLUDE_MODEM: ${{ inputs.include_modem_stub }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $inf2cat  = "${{ steps.wdk.outputs.bin_x64 }}\Inf2Cat.exe"
+          $signtool = "${{ steps.wdk.outputs.bin_arm64 }}\signtool.exe"
+          if (-not (Test-Path $signtool)) {
+            $signtool = "${{ steps.wdk.outputs.bin_x64 }}\signtool.exe"
+          }
+
+          $targets = @(
+            "04-bluetooth-riva",
+            "06-sdcard-sdhc2",
+            "07-audio-speaker-mic",
+            "08-gpu-adreno506",
+            "09-camera-cci"
+          )
+          if ($INCLUDE_MODEM -eq "true") {
+            $targets += "05-modem-sim"
+          }
+
+          $stubC = @'
+          #include <ntddk.h>
+          DRIVER_UNLOAD StubUnload;
+          VOID StubUnload(_In_ PDRIVER_OBJECT DriverObject) { UNREFERENCED_PARAMETER(DriverObject); }
+          NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath) {
+              UNREFERENCED_PARAMETER(RegistryPath);
+              DriverObject->DriverUnload = StubUnload;
+              return STATUS_SUCCESS;
+          }
+          '@
+
+          foreach ($t in $targets) {
+            $dir = Join-Path $PWD "drivers\$t"
+            if (-not (Test-Path $dir)) { continue }
+
+            $inf = Get-ChildItem $dir -Filter "*.inf" | Select-Object -First 1
+            if (-not $inf) { continue }
+
+            $baseName = [IO.Path]::GetFileNameWithoutExtension($inf.Name)
+            $sysPath  = Join-Path $dir "$baseName.sys"
+            $cPath    = Join-Path $env:TEMP "$baseName.c"
+            Set-Content -Path $cPath -Value $stubC -Encoding ASCII
+
+            $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+            if ($cl) {
+              & $cl.Source /nologo /kernel /Zl /GS- /W3 `
+                /I "C:\Program Files (x86)\Windows Kits\10\Include\10.0.22621.0\km" `
+                /I "C:\Program Files (x86)\Windows Kits\10\Include\10.0.22621.0\shared" `
+                "$cPath" /link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /OUT:"$sysPath"
+            } else {
+              Write-Warning "MSVC km compiler not available on hosted runner; skipping .sys compile for $t"
+            }
+
+            & $inf2cat /driver:"$dir" /os:10_RS5_ARM64 /verbose
+
+            $catPath = Join-Path $dir "$baseName.cat"
+            if (-not (Test-Path $catPath)) {
+              $catAny = Get-ChildItem $dir -Filter "*.cat" | Select-Object -First 1
+              if ($catAny) { $catPath = $catAny.FullName }
+            }
+
+            if (Test-Path $sysPath) {
+              & $signtool sign /f "certs\ci_signing.pfx" /p "$PFX_PASS" /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 "$sysPath"
+            }
+            if (Test-Path $catPath) {
+              & $signtool sign /f "certs\ci_signing.pfx" /p "$PFX_PASS" /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 "$catPath"
+            }
+          }
+
+      - name: Cleanup temporary PFX
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue "certs\ci_signing.pfx"
+
+      - name: Upload signed driver pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tissot-drivers-04-09-signed
+          path: |
+            drivers/04-*/**
+            drivers/05-*/**
+            drivers/06-*/**
+            drivers/07-*/**
+            drivers/08-*/**
+            drivers/09-*/**
+            certs/tissot_test.cer

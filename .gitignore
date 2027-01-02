@@ -1,0 +1,4 @@
+certs/*.pfx
+certs/*.key
+*.pfx
+*.key
