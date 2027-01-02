@@ -1,5 +1,11 @@
 #include <ntddk.h>
 
+#define TISSOT_WCNSS_PA       0x0A000000ULL
+#define TISSOT_WCNSS_SIZE     0x280000U
+#define TISSOT_PRONTO_OFFSET  0x21B000U
+#define TISSOT_PRONTO_PA      0x0A21B000ULL
+#define TISSOT_PRONTO_SIZE    0x3000U
+
 static VOID
 TissotWifiLogDword(_In_ PUNICODE_STRING RegPath, _In_ PCWSTR ValueName, _In_ ULONG Value)
 {
@@ -36,35 +42,35 @@ DriverEntry(
 
     DriverObject->DriverUnload = TissotWifiUnload;
 
-    TissotWifiLogDword(RegistryPath, L"Stage", 2U);
+    TissotWifiLogDword(RegistryPath, L"Stage", 3U);
     TissotWifiLogDword(RegistryPath, L"DriverEntryOk", 1U);
 
     /* 1. WCNSS MMIO window (0x0A000000, size 0x280000) */
-    pa.QuadPart = 0x0A000000ULL;
-    va = (PUCHAR)MmMapIoSpace(pa, 0x280000U, MmNonCached);
+    pa.QuadPart = TISSOT_WCNSS_PA;
+    va = (PUCHAR)MmMapIoSpace(pa, TISSOT_WCNSS_SIZE, MmNonCached);
     TissotWifiLogDword(RegistryPath, L"WcnssMapped", (va != NULL) ? 1U : 0U);
-    TissotWifiLogDword(RegistryPath, L"WcnssBaseLow", pa.LowPart);
+    TissotWifiLogDword(RegistryPath, L"WcnssBaseLow", (ULONG)TISSOT_WCNSS_PA);
 
     if (va != NULL) {
         __try {
-            val = READ_REGISTER_ULONG((volatile ULONG *)(va + 0x21B000U));
+            val = READ_REGISTER_ULONG((volatile ULONG *)(va + TISSOT_PRONTO_OFFSET));
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             fault = GetExceptionCode();
             val = 0xDEADDEADU;
         }
         TissotWifiLogDword(RegistryPath, L"ProntoReg00", val);
         TissotWifiLogDword(RegistryPath, L"WcnssReadFault", fault);
-        MmUnmapIoSpace(va, 0x280000U);
+        MmUnmapIoSpace(va, TISSOT_WCNSS_SIZE);
         va = NULL;
     }
 
     /* 2. Separate Pronto window (0x0A21B000, size 0x3000) */
     val = 0xFFFFFFFFU;
     fault = 0U;
-    pa.QuadPart = 0x0A21B000ULL;
-    va = (PUCHAR)MmMapIoSpace(pa, 0x3000U, MmNonCached);
+    pa.QuadPart = TISSOT_PRONTO_PA;
+    va = (PUCHAR)MmMapIoSpace(pa, TISSOT_PRONTO_SIZE, MmNonCached);
     TissotWifiLogDword(RegistryPath, L"ProntoMapped", (va != NULL) ? 1U : 0U);
-    TissotWifiLogDword(RegistryPath, L"ProntoBaseLow", pa.LowPart);
+    TissotWifiLogDword(RegistryPath, L"ProntoBaseLow", (ULONG)TISSOT_PRONTO_PA);
 
     if (va != NULL) {
         __try {
@@ -75,7 +81,7 @@ DriverEntry(
         }
         TissotWifiLogDword(RegistryPath, L"ProntoDirectReg00", val);
         TissotWifiLogDword(RegistryPath, L"ProntoReadFault", fault);
-        MmUnmapIoSpace(va, 0x3000U);
+        MmUnmapIoSpace(va, TISSOT_PRONTO_SIZE);
     }
 
     return STATUS_SUCCESS;
